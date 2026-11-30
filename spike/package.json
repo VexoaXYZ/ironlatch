@@ -1,0 +1,10 @@
+{
+  "name": "ironlatch-spike",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "better-auth": "1.7.29",
+    "convex": "1.51.0",
+    "hash-wasm": "^4.13.0"
+  }
+}

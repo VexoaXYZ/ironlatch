@@ -21,6 +21,8 @@ Targets Better Auth 1.7.x and Convex Cloud.
 | Security defaults | OAuth state bound to the browser (state cookie check on), one-time-token verifier bound server-side, lean JWT claims, leaked password check (Have I Been Pwned). |
 | Migration importer | None. New apps only. |
 | Support | Peer range on the current Better Auth minor, CI against every release. Convex Cloud first; self-hosted later. |
+| Isolation | Auth data stays in the component (about 6 ms per component call) rather than app tables. Chosen for security; the cookie cache keeps get-session at 0 reads. |
+| Rate limits in queries | Skipped: a query cannot change state, so read-only GETs are not counted. Writes are counted atomically. |
 
 ## Spike results (2026-11-30, convex 1.51.0, better-auth 1.7.29, Convex Cloud dev deployment)
 

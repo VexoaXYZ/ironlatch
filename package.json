@@ -1,0 +1,58 @@
+{
+  "name": "ironlatch",
+  "version": "0.1.0",
+  "description": "Better Auth on Convex as one component: every auth request runs in a single Convex transaction, plugin schemas need no codegen, and Convex tokens are signed by the deployment.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VexoaXYZ/ironlatch.git"
+  },
+  "keywords": [
+    "better-auth",
+    "convex",
+    "auth",
+    "authentication",
+    "convex-component"
+  ],
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/server/index.d.ts",
+      "default": "./dist/server/index.js"
+    },
+    "./convex.config": {
+      "@convex-dev/component-source": "./src/component/convex.config.ts",
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "better-auth": ">=1.7.29 <1.8.0",
+    "convex": "^1.51.0"
+  },
+  "dependencies": {
+    "hash-wasm": "4.13.0"
+  },
+  "devDependencies": {
+    "@better-auth/core": "1.7.29",
+    "@better-auth/test-utils": "1.7.29",
+    "@edge-runtime/vm": "5.0.0",
+    "@types/node": "24.5.2",
+    "better-auth": "1.7.29",
+    "convex": "1.51.0",
+    "convex-test": "0.0.75",
+    "typescript": "5.9.3",
+    "vitest": "4.0.18"
+  }
+}

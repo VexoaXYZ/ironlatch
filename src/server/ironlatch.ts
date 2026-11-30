@@ -316,7 +316,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         const list = configured.filter((x): x is string => typeof x === "string");
         const base = o.baseURL ?? process.env.CONVEX_SITE_URL;
         if (typeof base === "string") list.push(new URL(base).origin);
-        const host = new URL(origin).host;
+        let host: string;
+        try {
+          host = new URL(origin).host;
+        } catch {
+          return false; // "null" or malformed Origin
+        }
         return list.some((pattern) => {
           if (!pattern.includes("*")) return pattern === origin;
           const re = new RegExp(

@@ -44,6 +44,8 @@ if (phase === "cors") {
   check("untrusted origin refused", evil.status === 403 && !evil.headers.get("access-control-allow-origin"), `${evil.status}`);
   const sneaky = await preflight("https://ironlatch.dev.evil.com");
   check("lookalike origin refused", sneaky.status === 403, `${sneaky.status}`);
+  const opaque = await preflight("null");
+  check("null origin refused", opaque.status === 403, `${opaque.status}`);
 }
 
 process.exit(failures ? 1 : 0);

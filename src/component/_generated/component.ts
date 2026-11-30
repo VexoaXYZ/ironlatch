@@ -63,7 +63,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           data: any;
           indexed: Array<string>;
           model: string;
-          unique: Array<string>;
+          unique: Array<Array<string>>;
         },
         any,
         Name
@@ -143,7 +143,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           indexed: Array<string>;
           model: string;
           set?: any;
-          unique: Array<string>;
+          unique: Array<Array<string>>;
           where: Array<{
             connector?: string;
             field: string;
@@ -175,7 +175,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           indexed: Array<string>;
           model: string;
-          unique: Array<string>;
+          unique: Array<Array<string>>;
           update: any;
           where: Array<{
             connector?: string;
@@ -194,7 +194,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           indexed: Array<string>;
           model: string;
-          unique: Array<string>;
+          unique: Array<Array<string>>;
           update: any;
           where: Array<{
             connector?: string;

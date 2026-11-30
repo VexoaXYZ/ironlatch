@@ -72,7 +72,11 @@ type AnyCtx =
 
 type ErrorData =
   | { ironlatch: "escalate"; to: Mode; reason: string }
-  | { ironlatch: "rollback"; response: SerializedResponse };
+  | {
+      ironlatch: "rollback";
+      response: SerializedResponse;
+      rateLimits: { key: string; window: number; max: number }[];
+    };
 
 // Paths that must start above their default mode.
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
@@ -167,10 +171,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         ...user.rateLimit,
         customStorage: user.rateLimit?.customStorage ?? {
           // Reads cannot change state, so queries skip the counter.
-          consume: async (key, rule) =>
-            mode === "query"
-              ? { allowed: true, retryAfter: null }
-              : caller.mutation("rateLimit", { key, window: rule.window, max: rule.max }),
+          consume: async (key, rule) => {
+            if (mode === "query") return { allowed: true, retryAfter: null };
+            const hit = { key, window: rule.window, max: rule.max };
+            state.rateLimits.push(hit);
+            return caller.mutation("rateLimit", hit);
+          },
         },
       },
       session: {
@@ -225,7 +231,11 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     }
     const out = await serializeResponse(res);
     if (state.rollback && mode === "mutation") {
-      throw new ConvexError({ ironlatch: "rollback", response: out } satisfies ErrorData);
+      throw new ConvexError({
+        ironlatch: "rollback",
+        response: out,
+        rateLimits: state.rateLimits,
+      } satisfies ErrorData);
     }
     return out;
   }
@@ -296,17 +306,29 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       opts: { basePath?: string; cors?: boolean } = {},
     ) {
       const basePath = opts.basePath ?? "/api/auth";
-      const allowedOrigins = () => {
+      // Same sources as Better Auth: a list or a per-request function, with "*" wildcards.
+      const isTrusted = async (origin: string, request: Request) => {
         const o = config.options();
-        const list = Array.isArray(o.trustedOrigins) ? [...o.trustedOrigins] : [];
+        const configured =
+          typeof o.trustedOrigins === "function"
+            ? await o.trustedOrigins(request)
+            : (o.trustedOrigins ?? []);
+        const list = configured.filter((x): x is string => typeof x === "string");
         const base = o.baseURL ?? process.env.CONVEX_SITE_URL;
         if (typeof base === "string") list.push(new URL(base).origin);
-        return list;
+        const host = new URL(origin).host;
+        return list.some((pattern) => {
+          if (!pattern.includes("*")) return pattern === origin;
+          const re = new RegExp(
+            `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`,
+          );
+          return re.test(pattern.includes("://") ? origin : host);
+        });
       };
-      const corsHeaders = (request: Request) => {
+      const corsHeaders = async (request: Request) => {
         const headers = new Headers();
         const origin = request.headers.get("origin");
-        if (opts.cors !== false && origin && allowedOrigins().includes(origin)) {
+        if (opts.cors !== false && origin && (await isTrusted(origin, request))) {
           headers.set("access-control-allow-origin", origin);
           headers.set("access-control-allow-credentials", "true");
           headers.set("vary", "origin");
@@ -328,7 +350,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
                 : mode === "mutation"
                   ? await ctx.runMutation(fns.ironlatchMutation, req)
                   : await ctx.runAction(fns.ironlatchAction, req);
-            return toResponse(res, corsHeaders(request));
+            return toResponse(res, await corsHeaders(request));
           } catch (error) {
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
             if (data?.ironlatch === "escalate") {
@@ -337,7 +359,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               continue;
             }
             if (data?.ironlatch === "rollback") {
-              return toResponse(data.response, corsHeaders(request));
+              // The rollback undid this request's rate-limit hits; count them
+              // again so failing requests cannot bypass the limit.
+              for (const hit of data.rateLimits) {
+                await ctx.runMutation(component.store.rateLimit, hit);
+              }
+              return toResponse(data.response, await corsHeaders(request));
             }
             throw error;
           }
@@ -346,7 +373,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       });
 
       const preflight = httpActionGeneric(async (_ctx, request) => {
-        const headers = corsHeaders(request);
+        const headers = await corsHeaders(request);
         if (!headers.has("access-control-allow-origin")) return new Response(null, { status: 403 });
         headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
         headers.set(

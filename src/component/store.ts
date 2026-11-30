@@ -23,7 +23,8 @@ const where = v.array(
 const writeHints = {
   // Fields Better Auth declares as indexed, unique or referenced.
   indexed: v.array(v.string()),
-  unique: v.array(v.string()),
+  // Field groups that must be unique together; single fields are groups of one.
+  unique: v.array(v.array(v.string())),
 };
 
 export const create = mutation({
@@ -33,7 +34,7 @@ export const create = mutation({
     const data = stripUndefined(a.data);
     if (typeof data.id !== "string") throw new Error("ironlatch: create needs a string id");
     const map = await ensureSlots(ctx.db, a.model, a.indexed);
-    await assertUnique(ctx.db, a.model, data, ["id", ...a.unique], map);
+    await assertUnique(ctx.db, a.model, data, [["id"], ...a.unique], map);
     await ctx.db.insert("rows", {
       model: a.model,
       rid: data.id,

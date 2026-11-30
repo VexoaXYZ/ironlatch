@@ -261,20 +261,21 @@ export async function assertUnique(
   db: Reader,
   model: string,
   data: Record<string, unknown>,
-  unique: string[],
+  unique: string[][],
   map: SlotMap,
   self?: Id<"rows">,
 ) {
-  for (const field of unique) {
-    const value = data[field];
-    if (value === undefined || value === null) continue;
-    const clash = await findRows(db, model, [{ field, operator: "eq", value }], { map });
+  for (const group of unique) {
+    // SQL semantics: a constraint with any null member never clashes.
+    if (group.some((field) => data[field] === undefined || data[field] === null)) continue;
+    const where = group.map((field) => ({ field, operator: "eq", value: data[field] }));
+    const clash = await findRows(db, model, where, { map });
     if (clash.some((r) => r._id !== self)) {
       throw new ConvexError({
         code: "UNIQUE_VIOLATION",
-        message: `ironlatch: ${model}.${field} must be unique`,
+        message: `ironlatch: ${model}.${group.join("+")} must be unique`,
         model,
-        field,
+        fields: group,
       });
     }
   }

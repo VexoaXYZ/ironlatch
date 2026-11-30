@@ -19,6 +19,8 @@ export class RequestState {
   escalateTo: Mode | null = null;
   reason = "";
   rollback = false;
+  /** Rate-limit hits counted in this request, replayed if the mutation rolls back. */
+  rateLimits: { key: string; window: number; max: number }[] = [];
 
   constructor(readonly mode: Mode) {}
 

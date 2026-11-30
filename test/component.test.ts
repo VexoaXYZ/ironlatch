@@ -53,10 +53,20 @@ describe("slots", () => {
 
   it("enforces unique fields inside the write", async () => {
     const t = convexTest(schema, modules);
-    const hints = { indexed: ["email"], unique: ["email"] };
+    const hints = { indexed: ["email"], unique: [["email"]] };
     await t.mutation(store.create, { model: "user", data: { id: "u1", email: "a@x.com" }, ...hints });
     await expect(
       t.mutation(store.create, { model: "user", data: { id: "u2", email: "a@x.com" }, ...hints }),
+    ).rejects.toThrow(/unique/);
+  });
+
+  it("enforces table-level unique indexes across fields", async () => {
+    const t = convexTest(schema, modules);
+    const hints = { indexed: ["a", "b"], unique: [["a", "b"]] };
+    await t.mutation(store.create, { model: "pair", data: { id: "p1", a: "x", b: "1" }, ...hints });
+    await t.mutation(store.create, { model: "pair", data: { id: "p2", a: "x", b: "2" }, ...hints });
+    await expect(
+      t.mutation(store.create, { model: "pair", data: { id: "p3", a: "x", b: "1" }, ...hints }),
     ).rejects.toThrow(/unique/);
   });
 

@@ -27,7 +27,9 @@ export type StoreCaller = {
   mutation: (fn: StoreFunction, args: Record<string, unknown>) => Promise<any>;
 };
 
-type Hints = Record<string, { indexed: string[]; unique: string[] }>;
+// `unique` holds field groups: a single-field constraint is a group of one,
+// a table-level unique index is a group of its fields.
+type Hints = Record<string, { indexed: string[]; unique: string[][] }>;
 
 function buildHints(
   schema: Parameters<AdapterFactoryCustomizeAdapterCreator>[0]["schema"],
@@ -35,18 +37,20 @@ function buildHints(
   const hints: Hints = {};
   for (const table of Object.values(schema)) {
     const indexed = new Set<string>();
-    const unique = new Set<string>();
+    const unique: string[][] = [];
     for (const [key, attr] of Object.entries(table.fields)) {
       const name = attr.fieldName ?? key;
-      if (attr.unique) unique.add(name);
+      if (attr.unique) unique.push([name]);
       if (attr.unique || attr.index || attr.references) indexed.add(name);
     }
-    for (const index of (table as { indexes?: { fields: string[] }[] }).indexes ?? []) {
-      for (const field of index.fields) {
-        indexed.add(table.fields[field]?.fieldName ?? field);
-      }
+    const indexes =
+      (table as { indexes?: { fields: string[]; unique?: boolean }[] }).indexes ?? [];
+    for (const index of indexes) {
+      const names = index.fields.map((f) => table.fields[f]?.fieldName ?? f);
+      for (const name of names) indexed.add(name);
+      if (index.unique) unique.push(names);
     }
-    hints[table.modelName] = { indexed: [...indexed], unique: [...unique] };
+    hints[table.modelName] = { indexed: [...indexed], unique };
   }
   return hints;
 }

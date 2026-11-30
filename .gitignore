@@ -1,0 +1,5 @@
+_research/
+node_modules/
+.env.local
+
+dist/

@@ -1,0 +1,87 @@
+# ironlatch
+
+Better Auth for Convex apps, as one Convex component. Install it with `app.use()`. There is no local install and no schema codegen, and every Better Auth plugin can store its data.
+
+> Early release. Server side only for now; client helpers for React, Next.js and TanStack Start come next.
+
+## Why it's fast
+
+- **One transaction per auth request.** The HTTP route runs the whole Better Auth request inside one Convex function. Reads like `get-session` run as a query. Writes like `sign-in` run as one mutation, so sign-up is atomic. A request that writes inside a query, or calls `fetch` inside a mutation (OAuth callbacks, the leaked password check), is retried one level up automatically, and the route remembers it.
+- **Cookie cache on.** `get-session` usually reads nothing from the database.
+- **Tokens signed by the deployment.** Convex tokens come from `ctx.auth.signJwt` (ES256, keys managed by Convex). There is no JWKS table and no key setup. Claims are lean: `sub` (user id), `sid` (session id), `aud`.
+- **Argon2id.** New passwords use Argon2id (16 MiB, t=3), about 2x faster than scrypt inside Convex. Existing Better Auth scrypt hashes still verify and are upgraded on the next sign-in.
+
+## Why it's safe
+
+- Auth data lives in the component, out of reach of app code.
+- `getSession(ctx)` checks the session row reactively: signing out ends every live query for that session at once.
+- Unique fields are enforced inside the write. Rate limits are atomic and transactional.
+- OAuth state stays bound to the browser (Better Auth's state cookie check is left on).
+- New passwords are checked against Have I Been Pwned by default.
+
+## Setup
+
+```ts
+// convex/convex.config.ts
+import { defineApp } from "convex/server";
+import ironlatch from "ironlatch/convex.config";
+
+const app = defineApp();
+app.use(ironlatch);
+export default app;
+```
+
+```ts
+// convex/auth.ts
+import { createIronlatch } from "ironlatch";
+import { components } from "./_generated/api";
+
+export const ironlatch = createIronlatch(components.ironlatch, {
+  options: () => ({
+    secret: process.env.BETTER_AUTH_SECRET,
+    trustedOrigins: [process.env.SITE_URL!],
+    emailAndPassword: { enabled: true },
+    // any Better Auth options and plugins, minus `database`
+  }),
+});
+
+export const { ironlatchQuery, ironlatchMutation, ironlatchAction } = ironlatch.functions();
+```
+
+```ts
+// convex/http.ts
+import { httpRouter } from "convex/server";
+import { internal } from "./_generated/api";
+import { ironlatch } from "./auth";
+
+const http = httpRouter();
+ironlatch.registerRoutes(http, internal.auth);
+export default http;
+```
+
+```ts
+// convex/auth.config.ts
+import { ironlatchAuthProvider } from "ironlatch";
+export default { providers: [ironlatchAuthProvider()] };
+```
+
+Better Auth is served at `<CONVEX_SITE_URL>/api/auth/*`. The client fetches a Convex token from `GET /api/auth/convex/token` (15 minute lifetime) and passes it to `ConvexClient.setAuth`.
+
+```ts
+// in any query, mutation or action
+const session = await ironlatch.getSession(ctx); // { userId, sessionId } | null
+const { userId } = await ironlatch.requireSession(ctx);
+```
+
+## Storage
+
+All models share one table. A model's indexed, unique and referenced fields are copied into indexed slot fields (`s0` to `s7`). The assignments are recorded per model and never move, and a new assignment backfills existing rows. Plugins and `additionalFields` therefore get real indexes with no schema change. Fields beyond eight per model are matched by scanning that model's rows.
+
+## Development
+
+```sh
+bun install
+bun run test         # Better Auth's adapter test suite + component tests (convex-test)
+bun run typecheck
+bun test/e2e.ts      # end-to-end against the deployment in .env.local running example/convex
+```

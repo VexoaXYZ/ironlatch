@@ -47,12 +47,17 @@
   "devDependencies": {
     "@better-auth/api-key": "1.7.29",
     "@better-auth/core": "1.7.29",
+    "@better-auth/passkey": "1.7.29",
+    "@better-auth/scim": "1.7.29",
+    "@better-auth/sso": "1.7.29",
+    "@better-auth/stripe": "1.7.29",
     "@better-auth/test-utils": "1.7.29",
     "@edge-runtime/vm": "5.0.0",
     "@types/node": "24.5.2",
     "better-auth": "1.7.29",
     "convex": "1.51.0",
     "convex-test": "0.0.75",
+    "stripe": "23.2.0",
     "typescript": "5.9.3",
     "vitest": "4.1.12"
   }

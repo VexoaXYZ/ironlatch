@@ -73,22 +73,51 @@ const session = await ironlatch.getSession(ctx); // { userId, sessionId } | null
 const { userId } = await ironlatch.requireSession(ctx);
 ```
 
+## Plugins that need Node
+
+`@better-auth/sso` bundles SAML support, which needs Node built-ins and cannot load in Convex's default runtime. Keep such plugins out of `options` and give them a `"use node"` action:
+
+```ts
+// convex/authNode.ts
+"use node";
+import { sso } from "@better-auth/sso";
+import { ironlatch } from "./auth";
+
+export const { ironlatchNode } = ironlatch.nodeFunctions({ plugins: () => [sso({ /* ... */ })] });
+```
+
+```ts
+// convex/http.ts
+ironlatch.registerRoutes(http, internal.auth, { node: internal.authNode.ironlatchNode });
+```
+
+Routes the default runtime does not know are retried in the Node action.
+
+## Network inside a transaction
+
+A request that needs the network (OAuth callbacks, sending mail, the Stripe SDK, the leaked password check) runs as an action, which has no transaction. Plugins that require one, such as SCIM provisioning, refuse with 501 in that case instead of writing half a change. So with SCIM, set Stripe's `createCustomerOnSignUp: false`; Stripe then creates the customer at the first upgrade.
+
 ## Storage
 
 All models share one table. A model's indexed, unique and referenced fields are copied into indexed slot fields (`s0` to `s7`). The assignments are recorded per model and never move, and a new assignment backfills existing rows. Plugins and `additionalFields` therefore get real indexes with no schema change. Fields beyond eight per model are matched by scanning that model's rows.
 
 ## Tested end to end
 
-`test/e2e-full.ts` runs these against a real Convex deployment (80 checks):
+`test/e2e-full.ts` runs these against a real Convex deployment (99 checks):
 
 | Area | Covered |
 |---|---|
 | Accounts | sign-up, update user, email verification link, change password (revoking other sessions), password reset by mail, list and revoke sessions, change email with confirmation, delete user |
 | Convex | token mint, `getSession` from a Convex query, sign-out seen by Convex at once |
 | Plugins | username, two-factor (TOTP and backup codes), organization (create, invite by mail, accept, members), admin (list, ban, unban), anonymous, magic link, email OTP, phone number, device authorization, one-time token, multi-session, jwt, bearer, API keys, generic OAuth against a mock provider |
+| Passkeys | registration, sign-in and replay rejection, with a software WebAuthn authenticator |
+| SSO | OIDC sign-in through the Node action against a mock identity provider with signed id_tokens, returning user, unknown domain |
+| Stripe | customer at upgrade, checkout session, signed webhook activating the subscription, forged webhook rejected, billing portal, against a mock Stripe API |
 | Safety | per-IP rate limiting, parallel sign-ups with one email create one account, rollback of a failed sign-up, CORS, leaked password check |
 
-Not covered yet: passkeys (needs a WebAuthn authenticator), SSO, SCIM, Stripe.
+Also: Better Auth's SCIM lifecycle contract (`test/live/scim.test.ts`), and a browser page served by the deployment (`/test/app`) driven in headless Chromium: sign-up, live Convex identity, sign-out, reload, httpOnly cookies, token refresh past a 60 second lifetime.
+
+Not covered: SAML (needs a SAML identity provider).
 
 ## Development
 
@@ -98,4 +127,6 @@ bun run test         # Better Auth's adapter test suite + component tests (conve
 bun run typecheck
 bun test/e2e.ts      # core flow against the deployment in .env.local running example/convex
 bun test/e2e-full.ts # every flow and plugin; needs IRONLATCH_TEST_MODE=on on that deployment
+                     # and IRONLATCH_TEST_STRIPE_WHSEC set to its webhook secret
+bunx vitest run -c vitest.live.config.ts  # SCIM contract; needs IRONLATCH_SCIM_TOKEN
 ```

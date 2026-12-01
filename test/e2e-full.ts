@@ -6,6 +6,8 @@
 import { readFileSync } from "node:fs";
 import { ConvexHttpClient } from "convex/browser";
 import { api } from "../example/convex/_generated/api";
+import Stripe from "stripe";
+import { SoftAuthenticator } from "./webauthn";
 
 const env = readFileSync(new URL("../.env.local", import.meta.url), "utf8");
 const CLOUD = env.match(/CONVEX_URL=(\S+)/)![1]!;
@@ -420,6 +422,91 @@ await section("generic OAuth (mock provider)", async () => {
   check("convex token for OAuth user", tok.status === 200, tok.status);
 });
 
+await section("passkey (software authenticator)", async () => {
+  const a = new Agent();
+  const addr = email("passkey");
+  await signUp(a, addr, pw());
+  const key = new SoftAuthenticator(new URL(SITE).hostname, SITE);
+  const opts = await a.get("/passkey/generate-register-options");
+  check("register options", opts.status === 200 && !!opts.json?.challenge, `${opts.status} ${opts.text.slice(0, 80)}`);
+  const reg = await a.post("/passkey/verify-registration", { response: await key.register(opts.json), name: "soft key" });
+  check("verify-registration", reg.status === 200, `${reg.status} ${reg.text.slice(0, 120)}`);
+  const list = await a.get("/passkey/list-user-passkeys");
+  check("listed", list.json?.length === 1, list.json?.length);
+
+  const b = new Agent();
+  const aopts = await b.get("/passkey/generate-authenticate-options");
+  check("authenticate options", aopts.status === 200 && !!aopts.json?.challenge, aopts.status);
+  const assertion = await key.authenticate(aopts.json);
+  const signIn = await b.post("/passkey/verify-authentication", { response: assertion });
+  check("passkey sign-in", signIn.status === 200 && (await b.session())?.user?.email === addr, `${signIn.status} ${signIn.text.slice(0, 120)}`);
+  const c = new Agent();
+  await c.get("/passkey/generate-authenticate-options");
+  check("replayed assertion rejected", (await c.post("/passkey/verify-authentication", { response: assertion })).status >= 400);
+});
+
+await section("SSO over OIDC (Node runtime, mock IdP)", async () => {
+  const addr = `sso+${run}@sso.example.com`;
+  const login = async () => {
+    const a = new Agent();
+    const start = await a.post("/sign-in/sso", { email: addr, callbackURL: `${ORIGIN}/employee` });
+    if (start.status !== 200) return { a, err: `start ${start.status} ${start.text.slice(0, 120)}` };
+    const authorize = new URL(start.json.url);
+    authorize.searchParams.set("login_hint", addr);
+    const idp = await a.get(authorize.toString());
+    const back = await a.get(idp.headers.get("location")!);
+    return { a, back };
+  };
+  const first = await login();
+  check("callback redirects to app", first.back?.status === 302 && first.back.headers.get("location") === `${ORIGIN}/employee`, first.err ?? first.back?.headers.get("location"));
+  const s1 = await first.a.session();
+  check("signed in as directory user", s1?.user?.email === addr, s1?.user?.email);
+  const second = await login();
+  check("returning SSO user keeps the same account", !!s1 && (await second.a.session())?.user?.id === s1.user.id);
+  check("convex token for SSO user", (await first.a.get("/convex/token")).status === 200);
+  const missing = await new Agent().post("/sign-in/sso", { email: `x+${run}@unknown-domain.example` , callbackURL: ORIGIN });
+  check("unknown SSO domain refused", missing.status >= 400 && missing.status !== 500, missing.status);
+  const nothing = await new Agent().get("/definitely-not-a-route");
+  check("unknown route is a 404", nothing.status === 404, nothing.status);
+});
+
+await section("stripe (mock Stripe API)", async () => {
+  const a = new Agent();
+  await signUp(a, email("stripe"), pw());
+  const up = await a.post("/subscription/upgrade", { plan: "pro", successUrl: `${ORIGIN}/ok`, cancelUrl: `${ORIGIN}/cancel` });
+  check("upgrade returns checkout url", up.status === 200 && String(up.json?.url).startsWith("https://checkout.stripe.test"), `${up.status} ${up.text.slice(0, 120)}`);
+  const customer = (await a.session())?.user?.stripeCustomerId;
+  check("customer created at upgrade", typeof customer === "string" && customer.startsWith("cus_"), customer);
+  const pending = await a.get("/subscription/list");
+  check(
+    "subscription pending before payment",
+    pending.status === 200 && Array.isArray(pending.json) && pending.json[0]?.status !== "active",
+    `${pending.status} ${pending.json?.[0]?.status}`,
+  );
+
+  const session = JSON.parse((await outbox(customer, "stripe-checkout")).token!);
+  const payload = JSON.stringify({
+    id: `evt_${run}`,
+    object: "event",
+    type: "checkout.session.completed",
+    api_version: "2025-01-01",
+    created: Math.floor(Date.now() / 1000),
+    livemode: false,
+    data: { object: { ...session, subscription: `sub_${run}`, status: "complete", payment_status: "paid" } },
+  });
+  const secret = process.env.IRONLATCH_TEST_STRIPE_WHSEC;
+  if (!secret) throw new Error("set IRONLATCH_TEST_STRIPE_WHSEC to the deployment's webhook secret");
+  const signature = await new Stripe("sk_test_local").webhooks.generateTestHeaderStringAsync({ payload, secret });
+  const forged = await fetch(`${SITE}/api/auth/stripe/webhook`, { method: "POST", headers: { "stripe-signature": "t=1,v1=bad", "content-type": "application/json" }, body: payload });
+  check("forged webhook rejected", forged.status === 400, forged.status);
+  const hook = await fetch(`${SITE}/api/auth/stripe/webhook`, { method: "POST", headers: { "stripe-signature": signature, "content-type": "application/json" }, body: payload });
+  check("signed webhook accepted", hook.status === 200, `${hook.status} ${(await hook.text()).slice(0, 100)}`);
+  const active = await a.get("/subscription/list");
+  check("subscription active after webhook", active.json?.[0]?.status === "active" && active.json?.[0]?.plan === "pro", active.json?.[0]);
+  const portal = await a.post("/subscription/billing-portal", { returnUrl: `${ORIGIN}/account` });
+  check("billing portal url", portal.status === 200 && String(portal.json?.url).includes("billing.stripe.test"), `${portal.status} ${portal.text.slice(0, 100)}`);
+});
+
 await section("concurrency", async () => {
   const addr = email("race");
   const results = await Promise.all(
@@ -429,13 +516,19 @@ await section("concurrency", async () => {
   check("parallel sign-ups create one account", codes.filter((c) => c === 200).length === 1, codes);
   const one = new Agent();
   const signIns = await Promise.all(
-    Array.from({ length: 6 }, async () => {
+    Array.from({ length: 12 }, async () => {
       const a = new Agent();
       const ok = await a.post("/sign-in/anonymous");
       return ok.status;
     }),
   );
-  check("parallel anonymous sign-ins all succeed", signIns.every((c) => c === 200), signIns);
+  // One IP, one path, all at once: each request either succeeds or is rate
+  // limited; none may fail on the shared counter.
+  check(
+    "12 parallel sign-ins from one IP: no server errors",
+    signIns.every((c) => c === 200 || c === 429) && signIns.filter((c) => c === 200).length >= 6,
+    signIns,
+  );
   void one;
 });
 

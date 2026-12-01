@@ -9,8 +9,12 @@
  */
 
 import type * as auth from "../auth.js";
+import type * as authNode from "../authNode.js";
 import type * as http from "../http.js";
 import type * as me from "../me.js";
+import type * as mockIdp from "../mockIdp.js";
+import type * as mockStripe from "../mockStripe.js";
+import type * as testPage from "../testPage.js";
 import type * as testing from "../testing.js";
 
 import type {
@@ -21,8 +25,12 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   auth: typeof auth;
+  authNode: typeof authNode;
   http: typeof http;
   me: typeof me;
+  mockIdp: typeof mockIdp;
+  mockStripe: typeof mockStripe;
+  testPage: typeof testPage;
   testing: typeof testing;
 }>;
 

@@ -33,7 +33,7 @@ import {
   type SerializedResponse,
 } from "./http.js";
 import { hashPassword, needsRehash, verifyPassword } from "./password.js";
-import { escalationLog, Escalation, higher, RequestState, type Mode } from "./state.js";
+import { escalationLog, Escalation, higher, isAction, RequestState, type Mode } from "./state.js";
 
 export type IronlatchConfig = {
   /**
@@ -72,11 +72,30 @@ type AnyCtx =
 
 type ErrorData =
   | { ironlatch: "escalate"; to: Mode; reason: string }
-  | {
-      ironlatch: "rollback";
-      response: SerializedResponse;
-      rateLimits: { key: string; window: number; max: number }[];
-    };
+  | { ironlatch: "rollback"; response: SerializedResponse }
+  | { ironlatch: "ratelimit"; hit: { key: string; window: number; max: number } };
+
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+
+type Hit = { key: string; window: number; max: number };
+type Verdict = { allowed: boolean; retryAfter: number | null };
+
+/** A grant names the exact rule it was counted under. */
+const grantId = (h: Hit) => `${h.key}|${h.window}|${h.max}`;
+
+/**
+ * Counts one rate-limit hit in its own short mutation. If so many requests
+ * hit one counter at once that Convex runs out of conflict retries, that
+ * burst is itself over the limit, so it is refused rather than failed.
+ */
+async function countHit(run: (h: Hit) => Promise<Verdict>, hit: Hit): Promise<Verdict> {
+  try {
+    return await run(hit);
+  } catch (e) {
+    if (!/changed while this mutation was being run/.test(String(e))) throw e;
+    return { allowed: false, retryAfter: 1 };
+  }
+}
 
 // Paths that must start above their default mode.
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
@@ -84,7 +103,6 @@ const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // one-off escalation (such as creating a signing key once) does not pin a
 // route to a slower mode for good.
 const LEARN_MS = 5 * 60 * 1000;
-const learned = new Map<string, { mode: Mode; until: number }>();
 
 export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   const url = process.env.CONVEX_CLOUD_URL!;
@@ -155,10 +173,16 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     } satisfies BetterAuthPlugin;
   }
 
-  function build(mode: Mode, caller: StoreCaller, sign?: Signer) {
+  function build(
+    mode: Mode,
+    caller: StoreCaller,
+    sign?: Signer,
+    extra: BetterAuthPlugin[] = [],
+    granted: string[] = [],
+  ) {
     const state = new RequestState(mode);
     const user = config.options();
-    const plugins = [...(user.plugins ?? []), ironlatchPlugin(state, sign)];
+    const plugins = [...(user.plugins ?? []), ...extra, ironlatchPlugin(state, sign)];
     if (config.leakedPasswordCheck !== false) plugins.push(haveIBeenPwned() as any);
     const options: BetterAuthOptions = {
       ...user,
@@ -173,12 +197,20 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       rateLimit: {
         ...user.rateLimit,
         customStorage: user.rateLimit?.customStorage ?? {
-          // Reads cannot change state, so queries skip the counter.
           consume: async (key, rule) => {
-            if (mode === "query") return { allowed: true, retryAfter: null };
             const hit = { key, window: rule.window, max: rule.max };
-            state.rateLimits.push(hit);
-            return caller.mutation("rateLimit", hit);
+            // Reads cannot change state, so queries skip the counter. A hit the
+            // HTTP route already counted under this exact rule is not counted
+            // twice; a different rule (say, a Node plugin's) counts again.
+            if (mode === "query" || granted.includes(grantId(hit))) {
+              return { allowed: true, retryAfter: null };
+            }
+            if (mode === "mutation") {
+              state.rateLimitHit = hit;
+              throw new Escalation("mutation", "rate limit hit counted outside");
+            }
+            // Actions have no transaction, so the counter is its own mutation.
+            return countHit((h) => caller.mutation("rateLimit", h), hit);
           },
         },
       },
@@ -188,6 +220,19 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       },
       telemetry: { enabled: false, ...user.telemetry },
       logger: { ...user.logger, log: escalationLog(state, user.logger) },
+      advanced: {
+        ...user.advanced,
+        // A Convex function ends when its handler returns, so background work
+        // must finish inside it: collect it and await it in run().
+        backgroundTasks: {
+          handler: (promise) => {
+            // Handle the rejection now, so no task is ever left unhandled
+            // while the drain is still awaiting an earlier one.
+            state.background.push(promise.then(undefined, (error) => state.noteRuntimeError(error)));
+            user.advanced?.backgroundTasks?.handler(promise);
+          },
+        },
+      },
       plugins,
     };
     return { auth: betterAuth(options), state };
@@ -198,6 +243,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     mode: Mode,
     ctx: AnyCtx,
     req: SerializedRequest,
+    extra?: BetterAuthPlugin[],
   ): Promise<SerializedResponse> {
     const sign: Signer | undefined =
       mode === "mutation"
@@ -207,14 +253,23 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               expiresInSeconds: ttl,
             })
         : undefined;
-    const { auth, state } = build(mode, callerFor(ctx), sign);
+    const { auth, state } = build(mode, callerFor(ctx), sign, extra, req.granted);
 
     // Queries and mutations cannot fetch. Catch the attempt so the request is
     // retried as an action instead of failing inside Better Auth.
-    const realFetch = globalThis.fetch;
-    if (mode !== "action") {
+    // Timers are refused too, and Convex fails the whole function the moment
+    // one is called, even if the error is caught (the Stripe SDK sets a
+    // request timeout before it fetches).
+    const real = {
+      fetch: globalThis.fetch,
+      setTimeout: globalThis.setTimeout,
+      setInterval: globalThis.setInterval,
+    };
+    if (!isAction(mode)) {
       globalThis.fetch = (async (input: unknown) =>
         state.escalate("action", `fetch ${String(input)}`)) as typeof fetch;
+      globalThis.setTimeout = (() => state.escalate("action", "setTimeout")) as unknown as typeof setTimeout;
+      globalThis.setInterval = (() => state.escalate("action", "setInterval")) as unknown as typeof setInterval;
     }
     let res: Response;
     try {
@@ -224,9 +279,15 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       if (!(error instanceof Escalation) && !state.escalateTo) throw error;
       res = new Response(null, { status: 500 });
     } finally {
-      globalThis.fetch = realFetch;
+      // Drain background tasks on every path, while the guards are in place.
+      // Indexing (not a snapshot) also awaits tasks queued during the drain.
+      for (let i = 0; i < state.background.length; i++) await state.background[i];
+      Object.assign(globalThis, real);
     }
 
+    if (state.rateLimitHit) {
+      throw new ConvexError({ ironlatch: "ratelimit", hit: state.rateLimitHit } satisfies ErrorData);
+    }
     if (state.escalateTo && state.escalateTo !== mode) {
       throw new ConvexError({
         ironlatch: "escalate",
@@ -236,11 +297,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     }
     const out = await serializeResponse(res);
     if (state.rollback && mode === "mutation") {
-      throw new ConvexError({
-        ironlatch: "rollback",
-        response: out,
-        rateLimits: state.rateLimits,
-      } satisfies ErrorData);
+      throw new ConvexError({ ironlatch: "rollback", response: out } satisfies ErrorData);
     }
     return out;
   }
@@ -301,6 +358,22 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     },
 
     /**
+     * For plugins that need Node built-ins (such as `@better-auth/sso`, which
+     * bundles SAML). Export the result from a `"use node"` module and pass it
+     * to `registerRoutes` as `node`; keep those plugins out of `options` so the
+     * default runtime never imports them. Routes the default runtime does not
+     * know are retried here.
+     */
+    nodeFunctions(extra: { plugins: () => BetterAuthPlugin[] }) {
+      return {
+        ironlatchNode: internalActionGeneric({
+          args: requestValidator,
+          handler: (ctx, req) => run("node", ctx, req, extra.plugins()),
+        }),
+      };
+    },
+
+    /**
      * Mounts Better Auth under `basePath` (default "/api/auth"). GET requests
      * start as queries and POST requests as mutations; a request that writes in
      * a query or fetches in a mutation is retried one level up.
@@ -308,9 +381,17 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     registerRoutes(
       http: HttpRouter,
       fns: IronlatchFunctions,
-      opts: { basePath?: string; cors?: boolean } = {},
+      opts: {
+        basePath?: string;
+        cors?: boolean;
+        /** `ironlatchNode` from `nodeFunctions`, if any plugin needs Node. */
+        node?: FunctionReference<"action", "internal">;
+      } = {},
     ) {
       const basePath = opts.basePath ?? "/api/auth";
+      // Per mount, so another router (or one without a Node action) never
+      // reuses a mode learned here.
+      const learned = new Map<string, { mode: Mode; until: number }>();
       // Same sources as Better Auth: a list or a per-request function, with "*" wildcards.
       const isTrusted = async (origin: string, request: Request) => {
         const o = config.options();
@@ -355,14 +436,24 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
           (memo && memo.until > Date.now() ? memo.mode : undefined) ??
           ROUTE_HINTS[path] ??
           (request.method === "GET" ? "query" : "mutation");
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < 6; attempt++) {
           try {
             const res: SerializedResponse =
               mode === "query"
                 ? await ctx.runQuery(fns.ironlatchQuery, req)
                 : mode === "mutation"
                   ? await ctx.runMutation(fns.ironlatchMutation, req)
-                  : await ctx.runAction(fns.ironlatchAction, req);
+                  : mode === "action"
+                    ? await ctx.runAction(fns.ironlatchAction, req)
+                    : await ctx.runAction(opts.node!, req);
+            // Better Auth's router answers an unknown path with an empty 404;
+            // that endpoint may belong to a Node plugin. Endpoint errors carry
+            // a JSON body and are returned as they are.
+            if (res.status === 404 && res.body === "" && opts.node && mode !== "node") {
+              mode = "node";
+              learned.set(key, { mode, until: Date.now() + LEARN_MS });
+              continue;
+            }
             return toResponse(res, await corsHeaders(request));
           } catch (error) {
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
@@ -371,12 +462,26 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               learned.set(key, { mode, until: Date.now() + LEARN_MS });
               continue;
             }
-            if (data?.ironlatch === "rollback") {
-              // The rollback undid this request's rate-limit hits; count them
-              // again so failing requests cannot bypass the limit.
-              for (const hit of data.rateLimits) {
-                await ctx.runMutation(component.store.rateLimit, hit);
+            if (data?.ironlatch === "ratelimit") {
+              // Count the hit in its own short mutation, outside the request's
+              // transaction, so it commits even if the request rolls back.
+              const verdict = await countHit(
+                (h) => ctx.runMutation(component.store.rateLimit, h),
+                data.hit,
+              );
+              if (!verdict.allowed) {
+                const headers = await corsHeaders(request);
+                headers.set("content-type", "application/json");
+                headers.set("x-retry-after", String(verdict.retryAfter ?? data.hit.window));
+                return new Response(
+                  JSON.stringify({ message: "Too many requests. Please try again later." }),
+                  { status: 429, headers },
+                );
               }
+              req.granted = [...(req.granted ?? []), grantId(data.hit)];
+              continue;
+            }
+            if (data?.ironlatch === "rollback") {
               return toResponse(data.response, await corsHeaders(request));
             }
             throw error;
@@ -388,7 +493,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       const preflight = httpActionGeneric(async (_ctx, request) => {
         const headers = await corsHeaders(request);
         if (!headers.has("access-control-allow-origin")) return new Response(null, { status: 403 });
-        headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+        headers.set("access-control-allow-methods", [...METHODS, "OPTIONS"].join(", "));
         headers.set(
           "access-control-allow-headers",
           request.headers.get("access-control-request-headers") ?? "content-type",
@@ -397,8 +502,8 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         return new Response(null, { status: 204, headers });
       });
 
-      http.route({ pathPrefix: `${basePath}/`, method: "GET", handler });
-      http.route({ pathPrefix: `${basePath}/`, method: "POST", handler });
+      // Plugins such as SCIM use PUT, PATCH and DELETE as well.
+      for (const method of METHODS) http.route({ pathPrefix: `${basePath}/`, method, handler });
       http.route({ pathPrefix: `${basePath}/`, method: "OPTIONS", handler: preflight });
     },
   };

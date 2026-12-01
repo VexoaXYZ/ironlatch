@@ -5,7 +5,7 @@ import {
   type AdapterFactoryCustomizeAdapterCreator,
   type DBAdapter,
 } from "better-auth/adapters";
-import type { RequestState } from "./state";
+import { isAction, type RequestState } from "./state";
 
 /** The component functions the adapter calls. */
 export type StoreFunction =
@@ -140,7 +140,7 @@ export function ironlatchAdapter(
       supportsArrays: true,
       supportsNumericIds: false,
       transaction:
-        state.mode === "action"
+        isAction(state.mode)
           ? false
           : async (cb) => {
               const trx = createAdapterFactory({

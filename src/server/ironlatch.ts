@@ -191,7 +191,6 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         ...user.logger,
         log: (level, message, ...args) => {
           for (const arg of args) state.noteRuntimeError(arg);
-          state.noteRuntimeError(message);
           if (user.logger?.log) user.logger.log(level, message, ...args);
           else if (!user.logger?.disabled) {
             (level === "error" ? console.error : level === "warn" ? console.warn : console.log)(

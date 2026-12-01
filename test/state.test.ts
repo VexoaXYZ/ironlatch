@@ -23,4 +23,14 @@ describe("RequestState.noteRuntimeError", () => {
     m.noteRuntimeError("plain string");
     expect(m.escalateTo).toBeNull();
   });
+
+  it("ignores request-controlled text", () => {
+    const s = new RequestState("query");
+    s.noteRuntimeError("Can't use fetch() in queries and mutations");
+    const api = new Error("Can't use fetch() in queries and mutations");
+    api.name = "APIError";
+    s.noteRuntimeError(api);
+    s.noteRuntimeError(new Error("invalid callbackURL: Can't use fetch() in queries and mutations"));
+    expect(s.escalateTo).toBeNull();
+  });
 });

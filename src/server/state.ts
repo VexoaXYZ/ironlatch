@@ -45,8 +45,10 @@ export class RequestState {
    * here and turned into an escalation.
    */
   noteRuntimeError(error: unknown) {
-    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-    const m = /Can't use (.+?) in queries( and mutations)?/i.exec(message);
+    // Only real runtime errors count. Log text and Better Auth's APIError can
+    // carry request input, which must never be able to steer escalation.
+    if (!(error instanceof Error) || error.name === "APIError") return;
+    const m = /^Can't use (.+?) in queries( and mutations)?/i.exec(error.message);
     if (m) this.need(m[2] ? "action" : "mutation", m[1]!);
   }
 }

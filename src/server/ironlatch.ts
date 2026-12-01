@@ -33,7 +33,7 @@ import {
   type SerializedResponse,
 } from "./http.js";
 import { hashPassword, needsRehash, verifyPassword } from "./password.js";
-import { escalationLog, Escalation, higher, RequestState, type Mode } from "./state.js";
+import { escalationLog, Escalation, higher, isAction, RequestState, type Mode } from "./state.js";
 
 export type IronlatchConfig = {
   /**
@@ -77,6 +77,8 @@ type ErrorData =
       response: SerializedResponse;
       rateLimits: { key: string; window: number; max: number }[];
     };
+
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 
 // Paths that must start above their default mode.
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
@@ -155,10 +157,10 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     } satisfies BetterAuthPlugin;
   }
 
-  function build(mode: Mode, caller: StoreCaller, sign?: Signer) {
+  function build(mode: Mode, caller: StoreCaller, sign?: Signer, extra: BetterAuthPlugin[] = []) {
     const state = new RequestState(mode);
     const user = config.options();
-    const plugins = [...(user.plugins ?? []), ironlatchPlugin(state, sign)];
+    const plugins = [...(user.plugins ?? []), ...extra, ironlatchPlugin(state, sign)];
     if (config.leakedPasswordCheck !== false) plugins.push(haveIBeenPwned() as any);
     const options: BetterAuthOptions = {
       ...user,
@@ -188,6 +190,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       },
       telemetry: { enabled: false, ...user.telemetry },
       logger: { ...user.logger, log: escalationLog(state, user.logger) },
+      advanced: {
+        ...user.advanced,
+        // A Convex function ends when its handler returns, so background work
+        // must finish inside it: collect it and await it in run().
+        backgroundTasks: { handler: (promise) => void state.background.push(promise) },
+      },
       plugins,
     };
     return { auth: betterAuth(options), state };
@@ -198,6 +206,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     mode: Mode,
     ctx: AnyCtx,
     req: SerializedRequest,
+    extra?: BetterAuthPlugin[],
   ): Promise<SerializedResponse> {
     const sign: Signer | undefined =
       mode === "mutation"
@@ -207,24 +216,37 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               expiresInSeconds: ttl,
             })
         : undefined;
-    const { auth, state } = build(mode, callerFor(ctx), sign);
+    const { auth, state } = build(mode, callerFor(ctx), sign, extra);
 
     // Queries and mutations cannot fetch. Catch the attempt so the request is
     // retried as an action instead of failing inside Better Auth.
-    const realFetch = globalThis.fetch;
-    if (mode !== "action") {
+    // Timers are refused too, and Convex fails the whole function the moment
+    // one is called, even if the error is caught (the Stripe SDK sets a
+    // request timeout before it fetches).
+    const real = {
+      fetch: globalThis.fetch,
+      setTimeout: globalThis.setTimeout,
+      setInterval: globalThis.setInterval,
+    };
+    if (!isAction(mode)) {
       globalThis.fetch = (async (input: unknown) =>
         state.escalate("action", `fetch ${String(input)}`)) as typeof fetch;
+      globalThis.setTimeout = (() => state.escalate("action", "setTimeout")) as unknown as typeof setTimeout;
+      globalThis.setInterval = (() => state.escalate("action", "setInterval")) as unknown as typeof setInterval;
     }
     let res: Response;
     try {
       res = await auth.handler(toRequest(req));
+      // Drain background tasks while the guards are still in place.
+      for (const result of await Promise.allSettled(state.background)) {
+        if (result.status === "rejected") state.noteRuntimeError(result.reason);
+      }
     } catch (error) {
       state.noteRuntimeError(error);
       if (!(error instanceof Escalation) && !state.escalateTo) throw error;
       res = new Response(null, { status: 500 });
     } finally {
-      globalThis.fetch = realFetch;
+      Object.assign(globalThis, real);
     }
 
     if (state.escalateTo && state.escalateTo !== mode) {
@@ -301,6 +323,22 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     },
 
     /**
+     * For plugins that need Node built-ins (such as `@better-auth/sso`, which
+     * bundles SAML). Export the result from a `"use node"` module and pass it
+     * to `registerRoutes` as `node`; keep those plugins out of `options` so the
+     * default runtime never imports them. Routes the default runtime does not
+     * know are retried here.
+     */
+    nodeFunctions(extra: { plugins: () => BetterAuthPlugin[] }) {
+      return {
+        ironlatchNode: internalActionGeneric({
+          args: requestValidator,
+          handler: (ctx, req) => run("node", ctx, req, extra.plugins()),
+        }),
+      };
+    },
+
+    /**
      * Mounts Better Auth under `basePath` (default "/api/auth"). GET requests
      * start as queries and POST requests as mutations; a request that writes in
      * a query or fetches in a mutation is retried one level up.
@@ -308,7 +346,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     registerRoutes(
       http: HttpRouter,
       fns: IronlatchFunctions,
-      opts: { basePath?: string; cors?: boolean } = {},
+      opts: {
+        basePath?: string;
+        cors?: boolean;
+        /** `ironlatchNode` from `nodeFunctions`, if any plugin needs Node. */
+        node?: FunctionReference<"action", "internal">;
+      } = {},
     ) {
       const basePath = opts.basePath ?? "/api/auth";
       // Same sources as Better Auth: a list or a per-request function, with "*" wildcards.
@@ -355,14 +398,24 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
           (memo && memo.until > Date.now() ? memo.mode : undefined) ??
           ROUTE_HINTS[path] ??
           (request.method === "GET" ? "query" : "mutation");
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < 4; attempt++) {
           try {
             const res: SerializedResponse =
               mode === "query"
                 ? await ctx.runQuery(fns.ironlatchQuery, req)
                 : mode === "mutation"
                   ? await ctx.runMutation(fns.ironlatchMutation, req)
-                  : await ctx.runAction(fns.ironlatchAction, req);
+                  : mode === "action"
+                    ? await ctx.runAction(fns.ironlatchAction, req)
+                    : await ctx.runAction(opts.node!, req);
+            // Better Auth's router answers an unknown path with an empty 404;
+            // that endpoint may belong to a Node plugin. Endpoint errors carry
+            // a JSON body and are returned as they are.
+            if (res.status === 404 && res.body === "" && opts.node && mode !== "node") {
+              mode = "node";
+              learned.set(key, { mode, until: Date.now() + LEARN_MS });
+              continue;
+            }
             return toResponse(res, await corsHeaders(request));
           } catch (error) {
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
@@ -388,7 +441,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       const preflight = httpActionGeneric(async (_ctx, request) => {
         const headers = await corsHeaders(request);
         if (!headers.has("access-control-allow-origin")) return new Response(null, { status: 403 });
-        headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+        headers.set("access-control-allow-methods", [...METHODS, "OPTIONS"].join(", "));
         headers.set(
           "access-control-allow-headers",
           request.headers.get("access-control-request-headers") ?? "content-type",
@@ -397,8 +450,8 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         return new Response(null, { status: 204, headers });
       });
 
-      http.route({ pathPrefix: `${basePath}/`, method: "GET", handler });
-      http.route({ pathPrefix: `${basePath}/`, method: "POST", handler });
+      // Plugins such as SCIM use PUT, PATCH and DELETE as well.
+      for (const method of METHODS) http.route({ pathPrefix: `${basePath}/`, method, handler });
       http.route({ pathPrefix: `${basePath}/`, method: "OPTIONS", handler: preflight });
     },
   };

@@ -1,5 +1,9 @@
 // In an app this is `import { createIronlatch } from "ironlatch";`
 import { apiKey } from "@better-auth/api-key";
+import { passkey } from "@better-auth/passkey";
+import { scim } from "@better-auth/scim";
+import { stripe } from "@better-auth/stripe";
+import Stripe from "stripe";
 import {
   admin,
   anonymous,
@@ -110,6 +114,31 @@ export const ironlatch = createIronlatch(components.ironlatch, {
         jwt(),
         bearer(),
         apiKey({ enableSessionForAPIKeys: true }),
+        passkey({ rpID: new URL(site).hostname, rpName: "ironlatch", origin: site }),
+        stripe({
+          // Points at the mock Stripe API that this deployment serves under /v1/.
+          stripeClient: new Stripe("sk_test_mock", {
+            host: new URL(site).hostname,
+            protocol: "https",
+            port: 443,
+            httpClient: Stripe.createFetchHttpClient(),
+            maxNetworkRetries: 0,
+          }),
+          stripeWebhookSecret: process.env.IRONLATCH_TEST_STRIPE_WHSEC ?? "",
+          // Off: creating the customer needs the network, which would take user
+          // creation out of a transaction, and SCIM requires one. Stripe creates
+          // the customer at the first upgrade instead.
+          createCustomerOnSignUp: false,
+          subscription: { enabled: true, plans: [{ name: "pro", priceId: "price_pro" }] },
+        }),
+        scim({
+          connections: [
+            {
+              id: "live",
+              credentials: [{ type: "bearer", id: "live-token", token: process.env.IRONLATCH_SCIM_TOKEN ?? "" }],
+            },
+          ],
+        }),
         genericOAuth({
           config: [
             {
@@ -126,6 +155,7 @@ export const ironlatch = createIronlatch(components.ironlatch, {
       ],
     };
   },
+  tokenTtlSeconds: Number(process.env.IRONLATCH_TOKEN_TTL ?? 900),
   leakedPasswordCheck: process.env.IRONLATCH_LEAKED_CHECK !== "off",
   argon2: process.env.IRONLATCH_ARGON !== "off",
 });

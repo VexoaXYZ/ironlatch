@@ -1,6 +1,10 @@
-export type Mode = "query" | "mutation" | "action";
+/** "node" is an action in Convex's Node runtime, for plugins that need Node built-ins. */
+export type Mode = "query" | "mutation" | "action" | "node";
 
-const RANK: Record<Mode, number> = { query: 0, mutation: 1, action: 2 };
+const RANK: Record<Mode, number> = { query: 0, mutation: 1, action: 2, node: 3 };
+
+/** Actions (V8 or Node) can fetch and use randomness, but share no transaction. */
+export const isAction = (mode: Mode) => mode === "action" || mode === "node";
 
 export class Escalation extends Error {
   constructor(
@@ -19,6 +23,8 @@ export class RequestState {
   escalateTo: Mode | null = null;
   reason = "";
   rollback = false;
+  /** Better Auth background tasks; awaited before the Convex function returns. */
+  background: Promise<unknown>[] = [];
   /** Rate-limit hits counted in this request, replayed if the mutation rolls back. */
   rateLimits: { key: string; window: number; max: number }[] = [];
 

@@ -86,7 +86,6 @@ const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // one-off escalation (such as creating a signing key once) does not pin a
 // route to a slower mode for good.
 const LEARN_MS = 5 * 60 * 1000;
-const learned = new Map<string, { mode: Mode; until: number }>();
 
 export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   const url = process.env.CONVEX_CLOUD_URL!;
@@ -194,7 +193,12 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         ...user.advanced,
         // A Convex function ends when its handler returns, so background work
         // must finish inside it: collect it and await it in run().
-        backgroundTasks: { handler: (promise) => void state.background.push(promise) },
+        backgroundTasks: {
+          handler: (promise) => {
+            state.background.push(promise);
+            user.advanced?.backgroundTasks?.handler(promise);
+          },
+        },
       },
       plugins,
     };
@@ -354,6 +358,9 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       } = {},
     ) {
       const basePath = opts.basePath ?? "/api/auth";
+      // Per mount, so another router (or one without a Node action) never
+      // reuses a mode learned here.
+      const learned = new Map<string, { mode: Mode; until: number }>();
       // Same sources as Better Auth: a list or a per-request function, with "*" wildcards.
       const isTrusted = async (origin: string, request: Request) => {
         const o = config.options();

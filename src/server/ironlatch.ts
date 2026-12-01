@@ -33,7 +33,7 @@ import {
   type SerializedResponse,
 } from "./http.js";
 import { hashPassword, needsRehash, verifyPassword } from "./password.js";
-import { Escalation, higher, RequestState, type Mode } from "./state.js";
+import { escalationLog, Escalation, higher, RequestState, type Mode } from "./state.js";
 
 export type IronlatchConfig = {
   /**
@@ -187,19 +187,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         cookieCache: { enabled: true, maxAge: 300, ...user.session?.cookieCache },
       },
       telemetry: { enabled: false, ...user.telemetry },
-      logger: {
-        ...user.logger,
-        log: (level, message, ...args) => {
-          for (const arg of args) state.noteRuntimeError(arg);
-          if (user.logger?.log) user.logger.log(level, message, ...args);
-          else if (!user.logger?.disabled) {
-            (level === "error" ? console.error : level === "warn" ? console.warn : console.log)(
-              `[Better Auth] ${message}`,
-              ...args,
-            );
-          }
-        },
-      },
+      logger: { ...user.logger, log: escalationLog(state, user.logger) },
       plugins,
     };
     return { auth: betterAuth(options), state };

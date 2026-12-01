@@ -1,5 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { RequestState } from "../src/server/state";
+import { escalationLog, RequestState } from "../src/server/state";
+
+describe("escalationLog", () => {
+  const refusal = () => new Error("Can't use cryptographic randomness in queries and mutations.");
+
+  it("escalates when the error is logged as the message", () => {
+    const s = new RequestState("query");
+    escalationLog(s, { disabled: true })("error", refusal() as unknown as string);
+    expect(s.escalateTo).toBe("action");
+  });
+
+  it("escalates when the error is an extra argument, and still calls the user logger", () => {
+    const s = new RequestState("mutation");
+    const seen: unknown[] = [];
+    escalationLog(s, { log: (...a) => seen.push(a) })("error", "Error", refusal());
+    expect(s.escalateTo).toBe("action");
+    expect(seen).toHaveLength(1);
+  });
+});
 
 describe("RequestState.noteRuntimeError", () => {
   it("moves a query that hits randomness or fetch up to an action", () => {

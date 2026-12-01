@@ -53,6 +53,29 @@ export class RequestState {
   }
 }
 
+type LogLevel = "debug" | "info" | "warn" | "error";
+type UserLogger = {
+  disabled?: boolean;
+  log?: (level: LogLevel, message: string, ...args: any[]) => void;
+};
+
+/**
+ * A Better Auth `log` function that reports Convex runtime refusals to the
+ * request state, then logs as the user configured. Better Auth passes errors
+ * either as extra arguments or as the message itself (`logger.error(e)`).
+ */
+export function escalationLog(state: RequestState, user?: UserLogger) {
+  return (level: LogLevel, message: string, ...args: any[]) => {
+    state.noteRuntimeError(message);
+    for (const arg of args) state.noteRuntimeError(arg);
+    if (user?.log) user.log(level, message, ...args);
+    else if (!user?.disabled) {
+      const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+      out("[Better Auth]", message, ...args);
+    }
+  };
+}
+
 export function higher(a: Mode, b: Mode): Mode {
   return RANK[a] >= RANK[b] ? a : b;
 }

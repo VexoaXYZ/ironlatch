@@ -24,13 +24,56 @@ export class RequestState {
 
   constructor(readonly mode: Mode) {}
 
-  escalate(to: Mode, reason: string): never {
+  /** Records that this request needs a higher mode, without throwing. */
+  need(to: Mode, reason: string) {
+    if (RANK[to] <= RANK[this.mode]) return;
     if (!this.escalateTo || RANK[to] > RANK[this.escalateTo]) {
       this.escalateTo = to;
       this.reason = reason;
     }
+  }
+
+  escalate(to: Mode, reason: string): never {
+    this.need(to, reason);
     throw new Escalation(to, reason);
   }
+
+  /**
+   * Convex refuses some APIs in queries and mutations ("Can't use fetch() in
+   * queries and mutations", "Can't use cryptographic randomness in queries
+   * and mutations"). Better Auth catches and logs these, so they are spotted
+   * here and turned into an escalation.
+   */
+  noteRuntimeError(error: unknown) {
+    // Only real runtime errors count. Log text and Better Auth's APIError can
+    // carry request input, which must never be able to steer escalation.
+    if (!(error instanceof Error) || error.name === "APIError") return;
+    const m = /^Can't use (.+?) in queries( and mutations)?/i.exec(error.message);
+    if (m) this.need(m[2] ? "action" : "mutation", m[1]!);
+  }
+}
+
+type LogLevel = "debug" | "info" | "warn" | "error";
+type UserLogger = {
+  disabled?: boolean;
+  log?: (level: LogLevel, message: string, ...args: any[]) => void;
+};
+
+/**
+ * A Better Auth `log` function that reports Convex runtime refusals to the
+ * request state, then logs as the user configured. Better Auth passes errors
+ * either as extra arguments or as the message itself (`logger.error(e)`).
+ */
+export function escalationLog(state: RequestState, user?: UserLogger) {
+  return (level: LogLevel, message: string, ...args: any[]) => {
+    state.noteRuntimeError(message);
+    for (const arg of args) state.noteRuntimeError(arg);
+    if (user?.log) user.log(level, message, ...args);
+    else if (!user?.disabled) {
+      const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+      out("[Better Auth]", message, ...args);
+    }
+  };
 }
 
 export function higher(a: Mode, b: Mode): Mode {

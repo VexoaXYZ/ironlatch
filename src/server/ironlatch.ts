@@ -33,7 +33,7 @@ import {
   type SerializedResponse,
 } from "./http.js";
 import { hashPassword, needsRehash, verifyPassword } from "./password.js";
-import { Escalation, higher, RequestState, type Mode } from "./state.js";
+import { escalationLog, Escalation, higher, RequestState, type Mode } from "./state.js";
 
 export type IronlatchConfig = {
   /**
@@ -80,8 +80,11 @@ type ErrorData =
 
 // Paths that must start above their default mode.
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
-// Learned per isolate: the lowest mode a route has needed.
-const learned = new Map<string, Mode>();
+// Learned per isolate: the mode a route last needed. Entries expire so a
+// one-off escalation (such as creating a signing key once) does not pin a
+// route to a slower mode for good.
+const LEARN_MS = 5 * 60 * 1000;
+const learned = new Map<string, { mode: Mode; until: number }>();
 
 export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   const url = process.env.CONVEX_CLOUD_URL!;
@@ -184,6 +187,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         cookieCache: { enabled: true, maxAge: 300, ...user.session?.cookieCache },
       },
       telemetry: { enabled: false, ...user.telemetry },
+      logger: { ...user.logger, log: escalationLog(state, user.logger) },
       plugins,
     };
     return { auth: betterAuth(options), state };
@@ -216,6 +220,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     try {
       res = await auth.handler(toRequest(req));
     } catch (error) {
+      state.noteRuntimeError(error);
       if (!(error instanceof Escalation) && !state.escalateTo) throw error;
       res = new Response(null, { status: 500 });
     } finally {
@@ -345,8 +350,11 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         const req = await serializeRequest(request);
         const path = new URL(request.url).pathname.slice(basePath.length) || "/";
         const key = `${request.method} ${path}`;
+        const memo = learned.get(key);
         let mode: Mode =
-          learned.get(key) ?? ROUTE_HINTS[path] ?? (request.method === "GET" ? "query" : "mutation");
+          (memo && memo.until > Date.now() ? memo.mode : undefined) ??
+          ROUTE_HINTS[path] ??
+          (request.method === "GET" ? "query" : "mutation");
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
             const res: SerializedResponse =
@@ -360,7 +368,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
             if (data?.ironlatch === "escalate") {
               mode = higher(mode, data.to);
-              learned.set(key, mode);
+              learned.set(key, { mode, until: Date.now() + LEARN_MS });
               continue;
             }
             if (data?.ironlatch === "rollback") {

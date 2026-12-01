@@ -241,15 +241,15 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     let res: Response;
     try {
       res = await auth.handler(toRequest(req));
-      // Drain background tasks while the guards are still in place.
-      for (const result of await Promise.allSettled(state.background)) {
-        if (result.status === "rejected") state.noteRuntimeError(result.reason);
-      }
     } catch (error) {
       state.noteRuntimeError(error);
       if (!(error instanceof Escalation) && !state.escalateTo) throw error;
       res = new Response(null, { status: 500 });
     } finally {
+      // Drain background tasks on every path, while the guards are in place.
+      for (const result of await Promise.allSettled(state.background)) {
+        if (result.status === "rejected") state.noteRuntimeError(result.reason);
+      }
       Object.assign(globalThis, real);
     }
 

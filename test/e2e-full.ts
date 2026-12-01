@@ -478,7 +478,11 @@ await section("stripe (mock Stripe API)", async () => {
   const customer = (await a.session())?.user?.stripeCustomerId;
   check("customer created at upgrade", typeof customer === "string" && customer.startsWith("cus_"), customer);
   const pending = await a.get("/subscription/list");
-  check("subscription pending before payment", pending.json?.[0]?.status !== "active", pending.json?.[0]?.status);
+  check(
+    "subscription pending before payment",
+    pending.status === 200 && Array.isArray(pending.json) && pending.json[0]?.status !== "active",
+    `${pending.status} ${pending.json?.[0]?.status}`,
+  );
 
   const session = JSON.parse((await outbox(customer, "stripe-checkout")).token!);
   const payload = JSON.stringify({

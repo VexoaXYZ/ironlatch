@@ -77,6 +77,26 @@ type ErrorData =
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 
+type Hit = { key: string; window: number; max: number };
+type Verdict = { allowed: boolean; retryAfter: number | null };
+
+/** A grant names the exact rule it was counted under. */
+const grantId = (h: Hit) => `${h.key}|${h.window}|${h.max}`;
+
+/**
+ * Counts one rate-limit hit in its own short mutation. If so many requests
+ * hit one counter at once that Convex runs out of conflict retries, that
+ * burst is itself over the limit, so it is refused rather than failed.
+ */
+async function countHit(run: (h: Hit) => Promise<Verdict>, hit: Hit): Promise<Verdict> {
+  try {
+    return await run(hit);
+  } catch (e) {
+    if (!/changed while this mutation was being run/.test(String(e))) throw e;
+    return { allowed: false, retryAfter: 1 };
+  }
+}
+
 // Paths that must start above their default mode.
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // Learned per isolate: the mode a route last needed. Entries expire so a
@@ -178,16 +198,19 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         ...user.rateLimit,
         customStorage: user.rateLimit?.customStorage ?? {
           consume: async (key, rule) => {
-            // Reads cannot change state, so queries skip the counter, and a
-            // hit the HTTP route already counted is not counted twice.
-            if (mode === "query" || granted.includes(key)) return { allowed: true, retryAfter: null };
             const hit = { key, window: rule.window, max: rule.max };
+            // Reads cannot change state, so queries skip the counter. A hit the
+            // HTTP route already counted under this exact rule is not counted
+            // twice; a different rule (say, a Node plugin's) counts again.
+            if (mode === "query" || granted.includes(grantId(hit))) {
+              return { allowed: true, retryAfter: null };
+            }
             if (mode === "mutation") {
               state.rateLimitHit = hit;
               throw new Escalation("mutation", "rate limit hit counted outside");
             }
             // Actions have no transaction, so the counter is its own mutation.
-            return caller.mutation("rateLimit", hit);
+            return countHit((h) => caller.mutation("rateLimit", h), hit);
           },
         },
       },
@@ -203,7 +226,9 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
         // must finish inside it: collect it and await it in run().
         backgroundTasks: {
           handler: (promise) => {
-            state.background.push(promise);
+            // Handle the rejection now, so no task is ever left unhandled
+            // while the drain is still awaiting an earlier one.
+            state.background.push(promise.then(undefined, (error) => state.noteRuntimeError(error)));
             user.advanced?.backgroundTasks?.handler(promise);
           },
         },
@@ -256,13 +281,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     } finally {
       // Drain background tasks on every path, while the guards are in place.
       // Indexing (not a snapshot) also awaits tasks queued during the drain.
-      for (let i = 0; i < state.background.length; i++) {
-        try {
-          await state.background[i];
-        } catch (error) {
-          state.noteRuntimeError(error);
-        }
-      }
+      for (let i = 0; i < state.background.length; i++) await state.background[i];
       Object.assign(globalThis, real);
     }
 
@@ -446,15 +465,10 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
             if (data?.ironlatch === "ratelimit") {
               // Count the hit in its own short mutation, outside the request's
               // transaction, so it commits even if the request rolls back.
-              let verdict: { allowed: boolean; retryAfter: number | null };
-              try {
-                verdict = await ctx.runMutation(component.store.rateLimit, data.hit);
-              } catch (e) {
-                // So many requests hit one counter at once that Convex ran out
-                // of conflict retries: that burst is itself over the limit.
-                if (!/changed while this mutation was being run/.test(String(e))) throw e;
-                verdict = { allowed: false, retryAfter: 1 };
-              }
+              const verdict = await countHit(
+                (h) => ctx.runMutation(component.store.rateLimit, h),
+                data.hit,
+              );
               if (!verdict.allowed) {
                 const headers = await corsHeaders(request);
                 headers.set("content-type", "application/json");
@@ -464,7 +478,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
                   { status: 429, headers },
                 );
               }
-              req.granted = [...(req.granted ?? []), data.hit.key];
+              req.granted = [...(req.granted ?? []), grantId(data.hit)];
               continue;
             }
             if (data?.ironlatch === "rollback") {

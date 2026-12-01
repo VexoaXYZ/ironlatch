@@ -25,8 +25,13 @@ export class RequestState {
   rollback = false;
   /** Better Auth background tasks; awaited before the Convex function returns. */
   background: Promise<unknown>[] = [];
-  /** Rate-limit hits counted in this request, replayed if the mutation rolls back. */
-  rateLimits: { key: string; window: number; max: number }[] = [];
+  /**
+   * A rate-limit hit a mutation needs counted first. Counting inside the main
+   * mutation makes parallel requests from one IP conflict on the counter row
+   * until Convex gives up, so the HTTP route counts it in its own short
+   * mutation and runs the request again with the hit granted.
+   */
+  rateLimitHit: { key: string; window: number; max: number } | null = null;
 
   constructor(readonly mode: Mode) {}
 

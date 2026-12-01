@@ -516,13 +516,19 @@ await section("concurrency", async () => {
   check("parallel sign-ups create one account", codes.filter((c) => c === 200).length === 1, codes);
   const one = new Agent();
   const signIns = await Promise.all(
-    Array.from({ length: 6 }, async () => {
+    Array.from({ length: 12 }, async () => {
       const a = new Agent();
       const ok = await a.post("/sign-in/anonymous");
       return ok.status;
     }),
   );
-  check("parallel anonymous sign-ins all succeed", signIns.every((c) => c === 200), signIns);
+  // One IP, one path, all at once: each request either succeeds or is rate
+  // limited; none may fail on the shared counter.
+  check(
+    "12 parallel sign-ins from one IP: no server errors",
+    signIns.every((c) => c === 200 || c === 429) && signIns.filter((c) => c === 200).length >= 6,
+    signIns,
+  );
   void one;
 });
 

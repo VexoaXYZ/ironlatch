@@ -5,6 +5,8 @@ export const requestValidator = v.object({
   url: v.string(),
   headers: v.array(v.array(v.string())),
   body: v.union(v.string(), v.null()),
+  // Rate-limit keys the HTTP route already counted and allowed for this request.
+  granted: v.optional(v.array(v.string())),
 });
 export type SerializedRequest = Infer<typeof requestValidator>;
 

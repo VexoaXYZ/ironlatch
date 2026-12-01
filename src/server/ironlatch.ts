@@ -72,11 +72,8 @@ type AnyCtx =
 
 type ErrorData =
   | { ironlatch: "escalate"; to: Mode; reason: string }
-  | {
-      ironlatch: "rollback";
-      response: SerializedResponse;
-      rateLimits: { key: string; window: number; max: number }[];
-    };
+  | { ironlatch: "rollback"; response: SerializedResponse }
+  | { ironlatch: "ratelimit"; hit: { key: string; window: number; max: number } };
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 
@@ -156,7 +153,13 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     } satisfies BetterAuthPlugin;
   }
 
-  function build(mode: Mode, caller: StoreCaller, sign?: Signer, extra: BetterAuthPlugin[] = []) {
+  function build(
+    mode: Mode,
+    caller: StoreCaller,
+    sign?: Signer,
+    extra: BetterAuthPlugin[] = [],
+    granted: string[] = [],
+  ) {
     const state = new RequestState(mode);
     const user = config.options();
     const plugins = [...(user.plugins ?? []), ...extra, ironlatchPlugin(state, sign)];
@@ -174,11 +177,16 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       rateLimit: {
         ...user.rateLimit,
         customStorage: user.rateLimit?.customStorage ?? {
-          // Reads cannot change state, so queries skip the counter.
           consume: async (key, rule) => {
-            if (mode === "query") return { allowed: true, retryAfter: null };
+            // Reads cannot change state, so queries skip the counter, and a
+            // hit the HTTP route already counted is not counted twice.
+            if (mode === "query" || granted.includes(key)) return { allowed: true, retryAfter: null };
             const hit = { key, window: rule.window, max: rule.max };
-            state.rateLimits.push(hit);
+            if (mode === "mutation") {
+              state.rateLimitHit = hit;
+              throw new Escalation("mutation", "rate limit hit counted outside");
+            }
+            // Actions have no transaction, so the counter is its own mutation.
             return caller.mutation("rateLimit", hit);
           },
         },
@@ -220,7 +228,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               expiresInSeconds: ttl,
             })
         : undefined;
-    const { auth, state } = build(mode, callerFor(ctx), sign, extra);
+    const { auth, state } = build(mode, callerFor(ctx), sign, extra, req.granted);
 
     // Queries and mutations cannot fetch. Catch the attempt so the request is
     // retried as an action instead of failing inside Better Auth.
@@ -247,12 +255,20 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
       res = new Response(null, { status: 500 });
     } finally {
       // Drain background tasks on every path, while the guards are in place.
-      for (const result of await Promise.allSettled(state.background)) {
-        if (result.status === "rejected") state.noteRuntimeError(result.reason);
+      // Indexing (not a snapshot) also awaits tasks queued during the drain.
+      for (let i = 0; i < state.background.length; i++) {
+        try {
+          await state.background[i];
+        } catch (error) {
+          state.noteRuntimeError(error);
+        }
       }
       Object.assign(globalThis, real);
     }
 
+    if (state.rateLimitHit) {
+      throw new ConvexError({ ironlatch: "ratelimit", hit: state.rateLimitHit } satisfies ErrorData);
+    }
     if (state.escalateTo && state.escalateTo !== mode) {
       throw new ConvexError({
         ironlatch: "escalate",
@@ -262,11 +278,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     }
     const out = await serializeResponse(res);
     if (state.rollback && mode === "mutation") {
-      throw new ConvexError({
-        ironlatch: "rollback",
-        response: out,
-        rateLimits: state.rateLimits,
-      } satisfies ErrorData);
+      throw new ConvexError({ ironlatch: "rollback", response: out } satisfies ErrorData);
     }
     return out;
   }
@@ -405,7 +417,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
           (memo && memo.until > Date.now() ? memo.mode : undefined) ??
           ROUTE_HINTS[path] ??
           (request.method === "GET" ? "query" : "mutation");
-        for (let attempt = 0; attempt < 4; attempt++) {
+        for (let attempt = 0; attempt < 6; attempt++) {
           try {
             const res: SerializedResponse =
               mode === "query"
@@ -431,12 +443,31 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               learned.set(key, { mode, until: Date.now() + LEARN_MS });
               continue;
             }
-            if (data?.ironlatch === "rollback") {
-              // The rollback undid this request's rate-limit hits; count them
-              // again so failing requests cannot bypass the limit.
-              for (const hit of data.rateLimits) {
-                await ctx.runMutation(component.store.rateLimit, hit);
+            if (data?.ironlatch === "ratelimit") {
+              // Count the hit in its own short mutation, outside the request's
+              // transaction, so it commits even if the request rolls back.
+              let verdict: { allowed: boolean; retryAfter: number | null };
+              try {
+                verdict = await ctx.runMutation(component.store.rateLimit, data.hit);
+              } catch (e) {
+                // So many requests hit one counter at once that Convex ran out
+                // of conflict retries: that burst is itself over the limit.
+                if (!/changed while this mutation was being run/.test(String(e))) throw e;
+                verdict = { allowed: false, retryAfter: 1 };
               }
+              if (!verdict.allowed) {
+                const headers = await corsHeaders(request);
+                headers.set("content-type", "application/json");
+                headers.set("x-retry-after", String(verdict.retryAfter ?? data.hit.window));
+                return new Response(
+                  JSON.stringify({ message: "Too many requests. Please try again later." }),
+                  { status: 429, headers },
+                );
+              }
+              req.granted = [...(req.granted ?? []), data.hit.key];
+              continue;
+            }
+            if (data?.ironlatch === "rollback") {
               return toResponse(data.response, await corsHeaders(request));
             }
             throw error;

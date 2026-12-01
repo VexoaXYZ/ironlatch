@@ -45,6 +45,7 @@
     "hash-wasm": "4.13.0"
   },
   "devDependencies": {
+    "@better-auth/api-key": "1.7.29",
     "@better-auth/core": "1.7.29",
     "@better-auth/test-utils": "1.7.29",
     "@edge-runtime/vm": "5.0.0",

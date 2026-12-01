@@ -77,11 +77,25 @@ const { userId } = await ironlatch.requireSession(ctx);
 
 All models share one table. A model's indexed, unique and referenced fields are copied into indexed slot fields (`s0` to `s7`). The assignments are recorded per model and never move, and a new assignment backfills existing rows. Plugins and `additionalFields` therefore get real indexes with no schema change. Fields beyond eight per model are matched by scanning that model's rows.
 
+## Tested end to end
+
+`test/e2e-full.ts` runs these against a real Convex deployment (80 checks):
+
+| Area | Covered |
+|---|---|
+| Accounts | sign-up, update user, email verification link, change password (revoking other sessions), password reset by mail, list and revoke sessions, change email with confirmation, delete user |
+| Convex | token mint, `getSession` from a Convex query, sign-out seen by Convex at once |
+| Plugins | username, two-factor (TOTP and backup codes), organization (create, invite by mail, accept, members), admin (list, ban, unban), anonymous, magic link, email OTP, phone number, device authorization, one-time token, multi-session, jwt, bearer, API keys, generic OAuth against a mock provider |
+| Safety | per-IP rate limiting, parallel sign-ups with one email create one account, rollback of a failed sign-up, CORS, leaked password check |
+
+Not covered yet: passkeys (needs a WebAuthn authenticator), SSO, SCIM, Stripe.
+
 ## Development
 
 ```sh
 bun install
 bun run test         # Better Auth's adapter test suite + component tests (convex-test)
 bun run typecheck
-bun test/e2e.ts      # end-to-end against the deployment in .env.local running example/convex
+bun test/e2e.ts      # core flow against the deployment in .env.local running example/convex
+bun test/e2e-full.ts # every flow and plugin; needs IRONLATCH_TEST_MODE=on on that deployment
 ```

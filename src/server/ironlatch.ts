@@ -30,6 +30,7 @@ import {
   type TriggerSink,
 } from "./adapter.js";
 import {
+  applyTrustedProxy,
   requestValidator,
   serializeRequest,
   serializeResponse,
@@ -518,6 +519,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
 
       const handler = httpActionGeneric(async (ctx, request) => {
         const req = await serializeRequest(request);
+        applyTrustedProxy(req, process.env.IRONLATCH_PROXY_SECRET);
         const path = new URL(request.url).pathname.slice(basePath.length) || "/";
         const key = `${request.method} ${path}`;
         const memo = learned.get(key);

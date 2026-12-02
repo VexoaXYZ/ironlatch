@@ -26,6 +26,39 @@ export async function serializeRequest(request: Request): Promise<SerializedRequ
   return { method: request.method, url: request.url, headers, body };
 }
 
+function sameSecret(a: string, b: string) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Behind an app's own proxy (`ironlatch/proxy`), Convex sees the proxy's IP
+ * for every visitor, so rate limits would be shared by all of them, and it
+ * overwrites `x-forwarded-host` with its own. A proxy that proves it knows
+ * `secret` may name the visitor's IP and the app's host and protocol instead
+ * (the host only counts with a dynamic `baseURL` and
+ * `advanced.trustedProxyHeaders`). The proxy headers are always stripped, so
+ * nothing else can claim them.
+ */
+export function applyTrustedProxy(req: SerializedRequest, secret: string | undefined) {
+  const get = (name: string) => req.headers.find(([k]) => k!.toLowerCase() === name)?.[1];
+  const claimed = get("x-ironlatch-proxy");
+  const forwarded = {
+    "x-forwarded-for": get("x-ironlatch-client-ip"),
+    "x-forwarded-host": get("x-ironlatch-forwarded-host"),
+    "x-forwarded-proto": get("x-ironlatch-forwarded-proto"),
+  };
+  req.headers = req.headers.filter(([k]) => !k!.toLowerCase().startsWith("x-ironlatch-"));
+  if (!secret || !claimed || !sameSecret(claimed, secret)) return;
+  for (const [name, value] of Object.entries(forwarded)) {
+    if (!value) continue;
+    req.headers = req.headers.filter(([k]) => k!.toLowerCase() !== name);
+    req.headers.push([name, value]);
+  }
+}
+
 export function toRequest(req: SerializedRequest): Request {
   const headers = new Headers();
   for (const [k, val] of req.headers) headers.append(k!, val!);

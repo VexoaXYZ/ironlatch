@@ -42,7 +42,23 @@ export const ironlatch = createIronlatch<DataModel>(components.ironlatch, {
     const site = process.env.CONVEX_SITE_URL!;
     return {
       secret: process.env.BETTER_AUTH_SECRET,
-      trustedOrigins: ["http://localhost:5173", "https://*.ironlatch.dev"],
+      // Served both directly and through the examples' proxies: build
+      // callback URLs for whichever host the request came through. The
+      // forwarded host is only taken from a proxy holding IRONLATCH_PROXY_SECRET.
+      baseURL: {
+        allowedHosts: [new URL(site).host, "localhost:4173", "localhost:3000", "localhost:3001"],
+        fallback: site,
+      },
+      advanced: { trustedProxyHeaders: true },
+      // 5173 is the e2e suite's origin; 4173, 3000 and 3001 are the Vite,
+      // Next.js and TanStack Start examples in examples/.
+      trustedOrigins: [
+        "http://localhost:5173",
+        "http://localhost:4173",
+        "http://localhost:3000",
+        "http://localhost:3001",
+        "https://*.ironlatch.dev",
+      ],
       emailAndPassword: {
         enabled: true,
         sendResetPassword: ({ user, url, token }) => mail({ to: user.email, kind: "reset", url, token }),

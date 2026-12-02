@@ -73,6 +73,33 @@ const session = await ironlatch.getSession(ctx); // { userId, sessionId } | null
 const { userId } = await ironlatch.requireSession(ctx);
 ```
 
+## Mirror users into your own table
+
+`triggers` run your code when Better Auth writes a model, with your mutation `ctx`. When the request runs as a mutation (most do), they share its transaction: a sign-up that fails halfway, or a trigger that throws, leaves nothing behind.
+
+```ts
+// convex/auth.ts
+import type { DataModel } from "./_generated/dataModel";
+
+export const ironlatch = createIronlatch<DataModel>(components.ironlatch, {
+  options: () => ({ /* ... */ }),
+  triggers: {
+    user: {
+      onCreate: async (ctx, user) => {
+        await ctx.db.insert("users", { authId: user.id, email: user.email, name: user.name });
+      },
+      onUpdate: async (ctx, user, prev) => { /* patch your row */ },
+      onDelete: async (ctx, prev) => { /* delete your row */ },
+    },
+  },
+});
+
+export const { ironlatchQuery, ironlatchMutation, ironlatchAction, ironlatchTrigger } =
+  ironlatch.functions();
+```
+
+Triggers are keyed by model name (`user`, `session`, `organization`, any plugin model). Rows arrive as Better Auth stores them: dates are ISO strings. Requests that need the network run as actions, which have no transaction: there each write commits on its own and each trigger runs as its own mutation (`ironlatchTrigger`) right after it, so a failure part way is not rolled back. The trigger then gets the row as it is when the trigger runs, so concurrent requests cannot leave an older version mirrored.
+
 ## Plugins that need Node
 
 `@better-auth/sso` bundles SAML support, which needs Node built-ins and cannot load in Convex's default runtime. Keep such plugins out of `options` and give them a `"use node"` action:
@@ -103,7 +130,7 @@ All models share one table. A model's indexed, unique and referenced fields are 
 
 ## Tested end to end
 
-`test/e2e-full.ts` runs these against a real Convex deployment (99 checks):
+`test/e2e-full.ts` runs these against a real Convex deployment (116 checks):
 
 | Area | Covered |
 |---|---|
@@ -111,13 +138,14 @@ All models share one table. A model's indexed, unique and referenced fields are 
 | Convex | token mint, `getSession` from a Convex query, sign-out seen by Convex at once |
 | Plugins | username, two-factor (TOTP and backup codes), organization (create, invite by mail, accept, members), admin (list, ban, unban), anonymous, magic link, email OTP, phone number, device authorization, one-time token, multi-session, jwt, bearer, API keys, generic OAuth against a mock provider |
 | Passkeys | registration, sign-in and replay rejection, with a software WebAuthn authenticator |
-| SSO | OIDC sign-in through the Node action against a mock identity provider with signed id_tokens, returning user, unknown domain |
+| SSO | OIDC sign-in through the Node action against a mock identity provider with signed id_tokens, returning user, unknown domain. SAML: provider registration, SP metadata, SP-initiated sign-in through the real ACS with a signed response, returning user, replayed response, tampered assertion and a response signed by another key all refused |
+| Triggers | users mirrored on sign-up (action), sign-in (mutation) and SAML sign-in (Node action); updates, deletes and roles mirrored; a failed sign-up running as a mutation leaves no mirrored row |
 | Stripe | customer at upgrade, checkout session, signed webhook activating the subscription, forged webhook rejected, billing portal, against a mock Stripe API |
 | Safety | per-IP rate limiting, parallel sign-ups with one email create one account, rollback of a failed sign-up, CORS, leaked password check |
 
 Also: Better Auth's SCIM lifecycle contract (`test/live/scim.test.ts`), and a browser page served by the deployment (`/test/app`) driven in headless Chromium: sign-up, live Convex identity, sign-out, reload, httpOnly cookies, token refresh past a 60 second lifetime.
 
-Not covered: SAML (needs a SAML identity provider).
+The SAML identity provider is mocked in the test process (`test/saml-idp.ts`, samlify, a signing key generated per run with openssl): in SP-initiated SAML the browser carries both messages, so the deployment never has to reach it.
 
 ## Development
 

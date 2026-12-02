@@ -8,6 +8,7 @@ import {
 } from "better-auth/api";
 import { haveIBeenPwned } from "better-auth/plugins/haveibeenpwned";
 import {
+  createFunctionHandle,
   httpActionGeneric,
   internalActionGeneric,
   internalMutationGeneric,
@@ -20,9 +21,14 @@ import {
   type GenericQueryCtx,
   type HttpRouter,
 } from "convex/server";
-import { ConvexError } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
-import { ironlatchAdapter, type StoreCaller } from "./adapter.js";
+import {
+  ironlatchAdapter,
+  type StoreCaller,
+  type TriggerEvent,
+  type TriggerSink,
+} from "./adapter.js";
 import {
   requestValidator,
   serializeRequest,
@@ -35,7 +41,26 @@ import {
 import { hashPassword, needsRehash, verifyPassword } from "./password.js";
 import { escalationLog, Escalation, higher, isAction, RequestState, type Mode } from "./state.js";
 
-export type IronlatchConfig = {
+type Row = Record<string, any>;
+
+/** What to run when Better Auth writes one model. */
+export type ModelTriggers<DM extends GenericDataModel = GenericDataModel> = {
+  onCreate?: (ctx: GenericMutationCtx<DM>, doc: Row) => Promise<void> | void;
+  onUpdate?: (ctx: GenericMutationCtx<DM>, doc: Row, prev: Row) => Promise<void> | void;
+  onDelete?: (ctx: GenericMutationCtx<DM>, prev: Row) => Promise<void> | void;
+};
+
+export type IronlatchConfig<DM extends GenericDataModel = GenericDataModel> = {
+  /**
+   * Run your own code when Better Auth writes a model, keyed by model name
+   * ("user", "session", "organization", ...; the database name if you renamed
+   * one). The usual use is mirroring users into your own table. Triggers get
+   * your mutation `ctx` and run in the same transaction as the write, so a
+   * failed sign-up leaves no mirrored row behind. Requests that run as
+   * actions (those that need the network) have no transaction: there each
+   * trigger runs as its own mutation right after its write.
+   */
+  triggers?: Record<string, ModelTriggers<DM>>;
   /**
    * Your Better Auth options, minus `database`. Called per request, so read
    * secrets from `process.env` here.
@@ -61,6 +86,8 @@ export type IronlatchFunctions = {
   ironlatchQuery: FunctionReference<"query", "internal">;
   ironlatchMutation: FunctionReference<"mutation", "internal">;
   ironlatchAction: FunctionReference<"action", "internal">;
+  /** Needed when `triggers` is set. */
+  ironlatchTrigger?: FunctionReference<"mutation", "internal">;
 };
 
 type Signer = (claims: { sub: string; sid: string }) => Promise<string>;
@@ -104,6 +131,21 @@ const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // route to a slower mode for good.
 const LEARN_MS = 5 * 60 * 1000;
 
+/**
+ * Actions write and trigger in separate transactions, so two requests can
+ * trigger out of order. A trigger run from an action gets the row as it is
+ * now (read in the trigger's own transaction), so whichever runs last mirrors
+ * the latest state. A row deleted since is left to its delete trigger (null).
+ */
+export async function withCurrentRow(
+  e: TriggerEvent,
+  read: (where: { field: string; operator: string; value: unknown }[]) => Promise<Row | null>,
+): Promise<TriggerEvent | null> {
+  if (e.op === "delete") return e;
+  const current = await read([{ field: "id", operator: "eq", value: e.doc!.id }]);
+  return current ? { ...e, doc: current } : null;
+}
+
 export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   const url = process.env.CONVEX_CLOUD_URL!;
   return {
@@ -115,10 +157,34 @@ export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   };
 }
 
-export function createIronlatch(component: ComponentApi, config: IronlatchConfig) {
+export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
+  component: ComponentApi,
+  config: IronlatchConfig<DM>,
+) {
   const ttl = Math.min(config.tokenTtlSeconds ?? 900, 3600);
   const audience = config.audience ?? "ironlatch";
   const useArgon = config.argon2 !== false;
+
+  async function dispatch(ctx: GenericMutationCtx<DM>, e: TriggerEvent) {
+    const t = config.triggers?.[e.model];
+    if (e.op === "create") await t?.onCreate?.(ctx, e.doc!);
+    else if (e.op === "update") await t?.onUpdate?.(ctx, e.doc!, e.prev!);
+    else await t?.onDelete?.(ctx, e.prev!);
+  }
+
+  function triggerSink(mode: Mode, ctx: AnyCtx, handle: string | undefined): TriggerSink | undefined {
+    const triggers = config.triggers;
+    if (!triggers) return undefined;
+    return {
+      has: (model) => model in triggers,
+      fire: async (e) => {
+        // Queries never get here: their first write escalates to a mutation.
+        if (mode === "mutation") return dispatch(ctx as unknown as GenericMutationCtx<DM>, e);
+        if (!handle) throw new Error("ironlatch: triggers are set, so export ironlatchTrigger from functions()");
+        await (ctx as GenericActionCtx<GenericDataModel>).runMutation(handle as any, e);
+      },
+    };
+  }
 
   function callerFor(ctx: AnyCtx): StoreCaller {
     return {
@@ -179,6 +245,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     sign?: Signer,
     extra: BetterAuthPlugin[] = [],
     granted: string[] = [],
+    triggers?: TriggerSink,
   ) {
     const state = new RequestState(mode);
     const user = config.options();
@@ -187,7 +254,7 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
     const options: BetterAuthOptions = {
       ...user,
       baseURL: user.baseURL ?? process.env.CONVEX_SITE_URL,
-      database: ironlatchAdapter(caller, state),
+      database: ironlatchAdapter(caller, state, triggers),
       emailAndPassword: user.emailAndPassword && {
         ...user.emailAndPassword,
         password: useArgon
@@ -253,7 +320,14 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
               expiresInSeconds: ttl,
             })
         : undefined;
-    const { auth, state } = build(mode, callerFor(ctx), sign, extra, req.granted);
+    const { auth, state } = build(
+      mode,
+      callerFor(ctx),
+      sign,
+      extra,
+      req.granted,
+      triggerSink(mode, ctx, req.trigger),
+    );
 
     // Queries and mutations cannot fetch. Catch the attempt so the request is
     // retried as an action instead of failing inside Better Auth.
@@ -354,6 +428,21 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
           args: requestValidator,
           handler: (ctx, req) => run("action", ctx, req),
         }),
+        /** Runs `triggers` for requests that run as actions. */
+        ironlatchTrigger: internalMutationGeneric({
+          args: {
+            model: v.string(),
+            op: v.union(v.literal("create"), v.literal("update"), v.literal("delete")),
+            doc: v.union(v.any(), v.null()),
+            prev: v.union(v.any(), v.null()),
+          },
+          handler: async (ctx, e) => {
+            const event = await withCurrentRow(e, (where) =>
+              ctx.runQuery(component.store.findOne, { model: e.model, where }),
+            );
+            if (event) await dispatch(ctx as unknown as GenericMutationCtx<DM>, event);
+          },
+        }),
       };
     },
 
@@ -438,6 +527,13 @@ export function createIronlatch(component: ComponentApi, config: IronlatchConfig
           (request.method === "GET" ? "query" : "mutation");
         for (let attempt = 0; attempt < 6; attempt++) {
           try {
+            // Actions have no ctx.db, so they run triggers through this mutation.
+            if (config.triggers && isAction(mode) && !req.trigger) {
+              if (!fns.ironlatchTrigger) {
+                throw new Error("ironlatch: triggers are set, so export ironlatchTrigger from functions()");
+              }
+              req.trigger = await createFunctionHandle(fns.ironlatchTrigger);
+            }
             const res: SerializedResponse =
               mode === "query"
                 ? await ctx.runQuery(fns.ironlatchQuery, req)

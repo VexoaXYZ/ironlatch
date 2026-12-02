@@ -123,7 +123,7 @@ export const fetchToken = createServerFn({ method: "GET" }).handler(() => getTok
 
 Both helpers read `CONVEX_SITE_URL`. Anything else that runs `fetch` can use `authProxy()` and `getToken(request)` from `ironlatch/proxy`.
 
-**Rate limits behind a proxy.** Convex sees every proxied request coming from your server, so all visitors would share one rate limit bucket. Set the same random `IRONLATCH_PROXY_SECRET` on the deployment and on your app: the proxy then forwards each visitor's IP, and the deployment trusts it only from a proxy that knows the secret. The proxy reads the IP from `x-forwarded-for`, which your host must set (Vercel, Netlify, Cloudflare and most load balancers do); pass `clientIp` to read another header.
+**Rate limits behind a proxy.** Convex sees every proxied request coming from your server, so all visitors would share one rate limit bucket. Set the same random `IRONLATCH_PROXY_SECRET` on the deployment and on your app: the proxy then forwards each visitor's IP, and the deployment trusts it only from a proxy that knows the secret. The proxy takes the last `x-forwarded-for` entry, the one added by the proxy or load balancer in front of your app. If nothing in front of your app sets that header (for example `next start` exposed directly), visitors control it, so pass `clientIp` to read your platform's own header instead.
 
 For redirect flows (social sign-in, magic links, SSO), set Better Auth's `baseURL` to your app's URL so callbacks come back through the proxy.
 

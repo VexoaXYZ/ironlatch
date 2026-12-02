@@ -24,9 +24,11 @@ export type ProxyOptions = {
    */
   proxySecret?: string;
   /**
-   * The visitor's IP. Default: the first `x-forwarded-for` entry, then
-   * `x-real-ip`. Only use this default where your host overwrites those
-   * headers (Vercel, Netlify, Cloudflare and most load balancers do).
+   * The visitor's IP. Default: the last `x-forwarded-for` entry (the one the
+   * proxy or load balancer in front of your app added), then `x-real-ip`.
+   * If nothing in front of your app sets `x-forwarded-for` (say, `next start`
+   * exposed directly), visitors control it, so pass your platform's own
+   * header here instead (for example `cf-connecting-ip` behind Cloudflare).
    */
   clientIp?: (request: { headers: HeadersLike }) => string | null;
 };
@@ -47,14 +49,17 @@ function settings(opts: ProxyOptions) {
     secret: opts.proxySecret ?? env("IRONLATCH_PROXY_SECRET"),
     clientIp:
       opts.clientIp ??
+      // The last entry is the one the nearest proxy added; earlier ones can
+      // come from the visitor.
       ((r: { headers: HeadersLike }) =>
-        r.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || r.headers.get("x-real-ip")),
+        r.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || r.headers.get("x-real-ip")),
   };
 }
 
 // Hop-by-hop headers, ones fetch() recomputes, and ironlatch's own (a visitor
 // must never be able to send those through).
-const DROP_REQUEST = ["host", "connection", "keep-alive", "transfer-encoding", "content-length"];
+// accept-encoding goes too: fetch() negotiates and decodes what it supports.
+const DROP_REQUEST = ["host", "connection", "keep-alive", "transfer-encoding", "content-length", "accept-encoding"];
 // fetch() already decoded the body, so its encoding and length no longer apply.
 const DROP_RESPONSE = ["content-encoding", "content-length", "transfer-encoding", "connection"];
 

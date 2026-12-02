@@ -23,38 +23,49 @@ export function IronlatchProvider({
   /**
    * A Convex token minted while server rendering (`getToken()` from
    * `ironlatch/next` or `ironlatch/tanstack-start`). Convex queries then start
-   * authenticated instead of waiting for the session to load.
+   * authenticated instead of waiting for the session to load. Read once, when
+   * the provider mounts.
    */
   initialToken?: string | null;
   children: ReactNode;
 }) {
-  // One token source per provider. The hook below must keep its identity, so
-  // it is built once per auth client.
-  const tokens = useRef<ReturnType<typeof createConvexTokens> | null>(null);
-  tokens.current ??= createConvexTokens(authClient, { initialToken });
-  const seeded = !!initialToken;
+  // One token source per auth client. initialToken only matters before the
+  // first session load, so later values are ignored on purpose.
+  const seedRef = useRef(initialToken);
+  const tokens = useMemo(
+    () => createConvexTokens(authClient, { initialToken: seedRef.current }),
+    [authClient],
+  );
+  const seeded = !!seedRef.current;
 
+  // ConvexProviderWithAuth needs this hook to keep its identity.
   const useAuth = useMemo(
     () =>
       function useIronlatchAuth() {
         const { data, isPending } = authClient.useSession();
+        // Better Auth reports isPending again on every refetch while signed
+        // out, so only the very first load counts as loading.
+        const loaded = useRef(false);
+        if (!isPending) loaded.current = true;
+        const firstLoad = isPending && !loaded.current;
         const sessionId = data?.session?.id ?? null;
-        // While the session loads, a server-rendered token stands in for it.
-        const assumeSignedIn = isPending && seeded;
-        const fetchAccessToken = useMemo(
-          () => tokens.current!.forSession(sessionId),
-          [sessionId],
-        );
+        if (loaded.current) {
+          tokens.dropSeed();
+          if (sessionId === null) tokens.clear();
+        }
+        // During the first load, a server-rendered token stands in for the session.
+        const assumeSignedIn = firstLoad && seeded;
+        const fetchAccessToken = useMemo(() => tokens.forSession(sessionId), [sessionId]);
         return useMemo(
           () => ({
-            isLoading: isPending && !seeded,
+            isLoading: firstLoad && !seeded,
             isAuthenticated: sessionId !== null || assumeSignedIn,
             fetchAccessToken,
           }),
-          [isPending, sessionId, assumeSignedIn, fetchAccessToken],
+          [firstLoad, sessionId, assumeSignedIn, fetchAccessToken],
         );
       },
-    [authClient, seeded],
+    [authClient, tokens, seeded],
   );
 
   return (

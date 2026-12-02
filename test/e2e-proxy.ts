@@ -67,12 +67,14 @@ for (let i = 0; i < 4; i++) mine.push(await viaProxy(v));
 const yours = await viaProxy(ip());
 check("authProxy forwards each visitor's IP", mine[3] === 429 && mine.slice(0, 3).every((s) => s === 200) && yours === 200, { mine, yours });
 
-// 4. Through a running example app's proxy route.
+// 4. Through a running example app's proxy route, as if behind a load
+// balancer that appends the real IP: the visitor rotates the entry they
+// control, which must not buy a fresh bucket.
 if (APP) {
   const w = ip();
-  const app = await burst(4, () => ({ "x-forwarded-for": w }), APP);
-  const next = await burst(1, () => ({ "x-forwarded-for": ip() }), APP);
-  check(`${APP} proxy forwards each visitor's IP`, app[3] === 429 && app.slice(0, 3).every((s) => s === 200) && next[0] === 200, { app, next });
+  const app = await burst(4, () => ({ "x-forwarded-for": `${ip()}, ${w}` }), APP);
+  const next = await burst(1, () => ({ "x-forwarded-for": `${ip()}, ${ip()}` }), APP);
+  check(`${APP} limits by the IP the load balancer added`, app[3] === 429 && app.slice(0, 3).every((s) => s === 200) && next[0] === 200, { app, next });
 }
 
 // 5. A redirect flow through the app: OAuth callbacks must come back to the

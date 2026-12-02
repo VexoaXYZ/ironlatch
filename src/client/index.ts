@@ -35,46 +35,65 @@ function decode(token: string): Cached | null {
 // closer to expiry than this.
 const MARGIN_MS = 30_000;
 
+const usable = (c: Cached | null): c is Cached => !!c && c.exp - MARGIN_MS > Date.now();
+
 /**
  * A token source shared by every fetcher it makes. `forSession(sessionId)`
  * returns a `fetchAccessToken` that only reuses a cached token minted for that
- * session, so switching accounts never leaks the previous user's token.
- * `initialToken` (from server rendering) is used while the session is still
- * loading (`sessionId` null) and for the session it was minted for.
+ * session, so switching accounts never hands Convex the previous user's token.
+ * `initialToken` (from server rendering) stands in only while the session
+ * has not loaded yet (`sessionId` null) until `dropSeed()` is called.
  */
 export function createConvexTokens(authClient: AuthClientLike, opts: { initialToken?: string | null } = {}) {
-  let cached: Cached | null = opts.initialToken ? decode(opts.initialToken) : null;
+  let seed: Cached | null = opts.initialToken ? decode(opts.initialToken) : null;
+  let cached: Cached | null = seed;
   let inflight: Promise<Cached | null> | null = null;
 
-  const fresh = () =>
-    (inflight ??= authClient
+  // The token for whatever session the cookie holds right now. `join` shares a
+  // request already in flight; a caller that needs a specific session and got
+  // another one asks again without joining, since that request may have been
+  // sent with the previous session's cookie.
+  const fresh = (join: boolean): Promise<Cached | null> => {
+    if (join && inflight) return inflight;
+    const request: Promise<Cached | null> = authClient
       .$fetch("/convex/token", { method: "GET" })
       .then(({ data }) => {
         const token = (data as { token?: unknown } | null)?.token;
-        return (cached = typeof token === "string" ? decode(token) : null);
+        return typeof token === "string" ? decode(token) : null;
       })
-      .catch(() => (cached = null))
-      .finally(() => {
-        inflight = null;
-      }));
+      .catch(() => null)
+      .then((result) => {
+        if (inflight === request) {
+          cached = result;
+          inflight = null;
+        }
+        return result;
+      });
+    inflight = request;
+    return request;
+  };
 
   return {
     forSession(sessionId: string | null): TokenFetcher {
       return async ({ forceRefreshToken = false } = {}) => {
-        const hit = cached;
-        if (
-          !forceRefreshToken &&
-          hit &&
-          (sessionId === null || hit.sid === sessionId) &&
-          hit.exp - MARGIN_MS > Date.now()
-        ) {
-          return hit.token;
+        if (sessionId === null) {
+          if (!forceRefreshToken && usable(seed)) return seed.token;
+          return (await fresh(false))?.token ?? null;
         }
-        return (await fresh())?.token ?? null;
+        const hit = cached;
+        if (!forceRefreshToken && usable(hit) && hit.sid === sessionId) return hit.token;
+        let result = await fresh(true);
+        if (result && result.sid !== sessionId) result = await fresh(false);
+        return result?.token ?? null;
       };
     },
-    /** Forget the cached token, for example after signing out. */
+    /** Stop standing in with the server-rendered token: the session has loaded. */
+    dropSeed() {
+      seed = null;
+    },
+    /** Forget every token, for example once signed out. */
     clear() {
+      seed = null;
       cached = null;
     },
   };

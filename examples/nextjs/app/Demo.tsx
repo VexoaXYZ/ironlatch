@@ -9,9 +9,12 @@ const whoami = makeFunctionReference<"query", Record<string, never>, { userId: s
   "me:whoami",
 );
 
+const tokenSubject = makeFunctionReference<"query", Record<string, never>, string | null>("me:tokenSubject");
+
 export function Demo({ title }: { title: string }) {
   const { data: session, isPending } = authClient.useSession();
   const me = useQuery(whoami, {});
+  const subject = useQuery(tokenSubject, {});
   const [error, setError] = useState("");
 
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -35,6 +38,9 @@ export function Demo({ title }: { title: string }) {
       </p>
       <p>
         Convex sees: <b data-testid="convex">{me === undefined ? "loading" : (me?.userId ?? "nobody")}</b>
+      </p>
+      <p>
+        Token names: <b data-testid="token">{subject === undefined ? "loading" : (subject ?? "nobody")}</b>
       </p>
       {session ? (
         <button data-testid="sign-out" onClick={() => authClient.signOut()}>

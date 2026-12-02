@@ -7,6 +7,12 @@ const b64url = (o: object) => btoa(JSON.stringify(o)).replace(/\+/g, "-").replac
 const jwt = (sid: string, expSeconds: number) =>
   `${b64url({ alg: "ES256" })}.${b64url({ sub: "u", sid, exp: Math.floor(Date.now() / 1000) + expSeconds })}.sig`;
 
+const decodeSid = (token: string | null) => {
+  if (!token) return null;
+  const part = token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
+  return JSON.parse(atob(part.padEnd(Math.ceil(part.length / 4) * 4, "="))).sid;
+};
+
 function fakeAuth(tokens: (string | null)[]) {
   const $fetch = vi.fn(async () => {
     const token = tokens.shift() ?? null;
@@ -46,6 +52,44 @@ describe("createConvexTokens", () => {
 
     const stale = createConvexTokens(fakeAuth([]), { initialToken: jwt("s1", 10) });
     expect(await stale.forSession("s1")()).toBeNull();
+  });
+
+  it("never reuses a token once signed out, even while a refetch is pending", async () => {
+    // A was server rendered, used, then signed out; the cookie is gone.
+    const auth = fakeAuth([null]);
+    const tokens = createConvexTokens(auth, { initialToken: jwt("sA", 900) });
+    expect(await tokens.forSession("sA")()).not.toBeNull();
+    tokens.dropSeed();
+    tokens.clear();
+    expect(await tokens.forSession(null)()).toBeNull();
+    expect(auth.$fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops standing in with the seed once the session has loaded", async () => {
+    const auth = fakeAuth([null]);
+    const tokens = createConvexTokens(auth, { initialToken: jwt("sA", 900) });
+    tokens.dropSeed();
+    expect(await tokens.forSession(null)()).toBeNull();
+  });
+
+  it("does not hand a session a token from a request sent with the previous cookie", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const auth = {
+      $fetch: vi.fn(async () => {
+        // The first request carries A's cookie and is slow; later ones carry B's.
+        const first = calls++ === 0;
+        if (first) await gate;
+        return { data: { token: jwt(first ? "sA" : "sB", 900) }, error: null };
+      }),
+    };
+    const tokens = createConvexTokens(auth);
+    const forA = tokens.forSession("sA")({ forceRefreshToken: true }); // in flight with A's cookie
+    const forB = tokens.forSession("sB")(); // the account switched meanwhile
+    release();
+    expect(decodeSid(await forA)).toBe("sA");
+    expect(decodeSid(await forB)).toBe("sB");
   });
 
   it("shares one request between concurrent callers and returns null when signed out", async () => {
@@ -106,7 +150,13 @@ describe("authProxy", () => {
     const proxy = authProxy({ convexSiteUrl: "https://dep.convex.site/", proxySecret: "s3cret" });
     const res = await proxy(
       new Request("https://app.example/api/auth/get-session?x=1", {
-        headers: { cookie: "c=1", "x-forwarded-for": "203.0.113.7, 10.0.0.1", "x-ironlatch-client-ip": "6.6.6.6" },
+        // The visitor wrote 6.6.6.6; the load balancer appended the real IP.
+        headers: {
+          cookie: "c=1",
+          "accept-encoding": "zstd",
+          "x-forwarded-for": "6.6.6.6, 203.0.113.7",
+          "x-ironlatch-client-ip": "6.6.6.6",
+        },
       }),
     );
     expect(seen[0]!.url).toBe("https://dep.convex.site/api/auth/get-session?x=1");
@@ -115,6 +165,7 @@ describe("authProxy", () => {
     expect(seen[0]!.headers.get("x-ironlatch-forwarded-host")).toBe("app.example");
     expect(seen[0]!.headers.get("x-ironlatch-forwarded-proto")).toBe("https");
     expect(seen[0]!.headers.get("cookie")).toBe("c=1");
+    expect(seen[0]!.headers.get("accept-encoding")).toBeNull();
     expect(res.headers.get("content-encoding")).toBeNull();
     expect(res.headers.getSetCookie()).toHaveLength(2);
 

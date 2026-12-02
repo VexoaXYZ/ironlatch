@@ -23,12 +23,33 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "pack": "bun run build && bun pm pack"
   },
   "exports": {
     ".": {
       "types": "./dist/server/index.d.ts",
       "default": "./dist/server/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
+    },
+    "./proxy": {
+      "types": "./dist/proxy/index.d.ts",
+      "default": "./dist/proxy/index.js"
+    },
+    "./next": {
+      "types": "./dist/next/index.d.ts",
+      "default": "./dist/next/index.js"
+    },
+    "./tanstack-start": {
+      "types": "./dist/tanstack-start/index.d.ts",
+      "default": "./dist/tanstack-start/index.js"
     },
     "./convex.config": {
       "@convex-dev/component-source": "./src/component/convex.config.ts",
@@ -39,7 +60,10 @@
   },
   "peerDependencies": {
     "better-auth": ">=1.7.29 <1.8.0",
-    "convex": "^1.51.0"
+    "convex": "^1.51.0",
+    "@tanstack/react-start": "^1.170.0",
+    "next": ">=15.0.0",
+    "react": ">=18.0.0"
   },
   "dependencies": {
     "hash-wasm": "4.13.0"
@@ -53,13 +77,28 @@
     "@better-auth/stripe": "1.7.29",
     "@better-auth/test-utils": "1.7.29",
     "@edge-runtime/vm": "5.0.0",
+    "@tanstack/react-start": "1.170.0",
     "@types/node": "24.5.2",
+    "@types/react": "19.3.3",
     "better-auth": "1.7.29",
     "convex": "1.51.0",
     "convex-test": "0.0.75",
+    "next": "16.4.6",
+    "react": "19.3.1",
     "samlify": "2.15.1",
     "stripe": "23.2.0",
     "typescript": "5.9.3",
     "vitest": "4.1.12"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/react-start": {
+      "optional": true
+    },
+    "next": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
   }
 }

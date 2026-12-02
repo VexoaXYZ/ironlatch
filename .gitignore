@@ -3,3 +3,11 @@ node_modules/
 .env.local
 
 dist/
+
+# examples install the packed tarball (bun run pack)
+*.tgz
+examples/*/bun.lock
+examples/*/.next/
+examples/*/next-env.d.ts
+examples/*/src/routeTree.gen.ts
+examples/*/.tanstack/

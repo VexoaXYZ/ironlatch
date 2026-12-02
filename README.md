@@ -2,7 +2,7 @@
 
 Better Auth for Convex apps, as one Convex component. Install it with `app.use()`. There is no local install and no schema codegen, and every Better Auth plugin can store its data.
 
-> Early release. Server side only for now; client helpers for React, Next.js and TanStack Start come next.
+> Early release. Server, React, Next.js and TanStack Start are covered; see `examples/`.
 
 ## Why it's fast
 
@@ -65,13 +65,67 @@ import { ironlatchAuthProvider } from "ironlatch";
 export default { providers: [ironlatchAuthProvider()] };
 ```
 
-Better Auth is served at `<CONVEX_SITE_URL>/api/auth/*`. The client fetches a Convex token from `GET /api/auth/convex/token` (15 minute lifetime) and passes it to `ConvexClient.setAuth`.
+Better Auth is served at `<CONVEX_SITE_URL>/api/auth/*`. Clients get a Convex token from `GET /api/auth/convex/token` (15 minute lifetime); `ironlatch/react` does this for you (see Web apps).
 
 ```ts
 // in any query, mutation or action
 const session = await ironlatch.getSession(ctx); // { userId, sessionId } | null
 const { userId } = await ironlatch.requireSession(ctx);
 ```
+
+## Web apps
+
+Serve Better Auth from your app's own origin and forward `/api/auth/*` to the deployment. The session cookie is then first-party and httpOnly: it survives third-party cookie blocking and page scripts never see it. Point Better Auth's client at your app (`createAuthClient()` with no `baseURL`, or your app's URL).
+
+```tsx
+// React (any framework): replaces ConvexProvider
+import { createAuthClient } from "better-auth/react";
+import { ConvexReactClient } from "convex/react";
+import { IronlatchProvider } from "ironlatch/react";
+
+const authClient = createAuthClient();
+const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
+
+<IronlatchProvider client={convex} authClient={authClient}>
+  <App />
+</IronlatchProvider>;
+```
+
+Convex queries run as the signed-in user and switch the moment someone signs in, out, or into another account. A Convex token is only ever reused for the session it was minted for.
+
+**Next.js** (`examples/nextjs`)
+
+```ts
+// app/api/auth/[...all]/route.ts
+import { authRouteHandlers } from "ironlatch/next";
+export const { GET, POST, PUT, PATCH, DELETE } = authRouteHandlers();
+
+// a server component: render as the signed-in user
+import { getToken } from "ironlatch/next";
+const token = await getToken();
+const me = await fetchQuery(api.me.whoami, {}, { token: token ?? undefined });
+// and pass it on: <IronlatchProvider initialToken={token} ...>
+```
+
+**TanStack Start** (`examples/tanstack-start`)
+
+```ts
+// src/routes/api/auth/$.ts
+import { authRouteHandlers } from "ironlatch/tanstack-start";
+export const Route = createFileRoute("/api/auth/$")({ server: { handlers: authRouteHandlers() } });
+
+// a server function
+import { getToken } from "ironlatch/tanstack-start";
+export const fetchToken = createServerFn({ method: "GET" }).handler(() => getToken());
+```
+
+**Vite SPA** (`examples/vite-react`): proxy `/api/auth` to `<CONVEX_SITE_URL>` with your host's rewrite (Vercel, Netlify, Cloudflare), or `server.proxy` in development.
+
+Both helpers read `CONVEX_SITE_URL`. Anything else that runs `fetch` can use `authProxy()` and `getToken(request)` from `ironlatch/proxy`.
+
+**Rate limits behind a proxy.** Convex sees every proxied request coming from your server, so all visitors would share one rate limit bucket. Set the same random `IRONLATCH_PROXY_SECRET` on the deployment and on your app: the proxy then forwards each visitor's IP, and the deployment trusts it only from a proxy that knows the secret. The proxy reads the IP from `x-forwarded-for`, which your host must set (Vercel, Netlify, Cloudflare and most load balancers do); pass `clientIp` to read another header.
+
+For redirect flows (social sign-in, magic links, SSO), set Better Auth's `baseURL` to your app's URL so callbacks come back through the proxy.
 
 ## Mirror users into your own table
 

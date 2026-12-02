@@ -84,7 +84,9 @@ export function createConvexTokens(authClient: AuthClientLike, opts: { initialTo
         if (!forceRefreshToken && usable(hit) && hit.sid === sessionId) return hit.token;
         let result = await fresh(true);
         if (result && result.sid !== sessionId) result = await fresh(false);
-        return result?.token ?? null;
+        // Still another session (another tab switched accounts): no token
+        // until this tab's session catches up.
+        return result?.sid === sessionId ? result.token : null;
       };
     },
     /** Stop standing in with the server-rendered token: the session has loaded. */
@@ -95,6 +97,7 @@ export function createConvexTokens(authClient: AuthClientLike, opts: { initialTo
     clear() {
       seed = null;
       cached = null;
+      inflight = null; // a late answer to an earlier request is discarded
     },
   };
 }

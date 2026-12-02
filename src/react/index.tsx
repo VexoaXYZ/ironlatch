@@ -55,7 +55,7 @@ export function IronlatchProvider({
         }
         // During the first load, a server-rendered token stands in for the session.
         const assumeSignedIn = firstLoad && seeded;
-        const fetchAccessToken = useMemo(() => tokens.forSession(sessionId), [sessionId]);
+        const fetchAccessToken = useMemo(() => tokens.forSession(sessionId), [tokens, sessionId]);
         return useMemo(
           () => ({
             isLoading: firstLoad && !seeded,

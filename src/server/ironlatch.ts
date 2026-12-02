@@ -131,6 +131,21 @@ const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // route to a slower mode for good.
 const LEARN_MS = 5 * 60 * 1000;
 
+/**
+ * Actions write and trigger in separate transactions, so two requests can
+ * trigger out of order. A trigger run from an action gets the row as it is
+ * now (read in the trigger's own transaction), so whichever runs last mirrors
+ * the latest state. A row deleted since is left to its delete trigger (null).
+ */
+export async function withCurrentRow(
+  e: TriggerEvent,
+  read: (where: { field: string; operator: string; value: unknown }[]) => Promise<Row | null>,
+): Promise<TriggerEvent | null> {
+  if (e.op === "delete") return e;
+  const current = await read([{ field: "id", operator: "eq", value: e.doc!.id }]);
+  return current ? { ...e, doc: current } : null;
+}
+
 export function ironlatchAuthProvider(opts: { audience?: string } = {}) {
   const url = process.env.CONVEX_CLOUD_URL!;
   return {
@@ -421,7 +436,12 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
             doc: v.union(v.any(), v.null()),
             prev: v.union(v.any(), v.null()),
           },
-          handler: (ctx, e) => dispatch(ctx as unknown as GenericMutationCtx<DM>, e),
+          handler: async (ctx, e) => {
+            const event = await withCurrentRow(e, (where) =>
+              ctx.runQuery(component.store.findOne, { model: e.model, where }),
+            );
+            if (event) await dispatch(ctx as unknown as GenericMutationCtx<DM>, event);
+          },
         }),
       };
     },

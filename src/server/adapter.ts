@@ -106,12 +106,20 @@ export function ironlatchAdapter(
     const watched = (model: string) => !!triggers?.has(model);
     const fire = async (model: string, changes: { doc?: any; prev?: any }[]) => {
       for (const c of changes) {
-        await triggers!.fire({
-          model,
-          op: c.prev ? (c.doc ? "update" : "delete") : "create",
-          doc: c.doc ?? null,
-          prev: c.prev ?? null,
-        });
+        try {
+          await triggers!.fire({
+            model,
+            op: c.prev ? (c.doc ? "update" : "delete") : "create",
+            doc: c.doc ?? null,
+            prev: c.prev ?? null,
+          });
+        } catch (error) {
+          // Better Auth may turn this into an error response outside any
+          // adapter transaction; the write and the trigger's own writes must
+          // still roll back with the mutation.
+          state.rollback = true;
+          throw error;
+        }
       }
     };
     return {

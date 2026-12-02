@@ -556,10 +556,12 @@ await section("SSO over SAML (Node runtime, mock IdP)", async () => {
     headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.saml.test" },
     body: new URLSearchParams(first.form!).toString(),
   });
-  check("replayed SAML response refused", !(await replay.session())?.user && again.status !== 500, `${again.status} ${again.headers.get("location")}`);
+  // A refusal: the ACS received the response and redirected with an error.
+  const refused = (r: Res | undefined) => r?.status === 302 && /error=/.test(r.headers.get("location") ?? "");
+  check("replayed SAML response refused", refused(again) && !(await replay.session())?.user, `${again.status} ${again.headers.get("location")}`);
 
   const forged = await login({ tamper: (xml) => xml.replaceAll(addr, `boss+${run}@saml${run}.example.com`) });
-  check("tampered assertion refused", !(await forged.a.session())?.user && forged.back?.status !== 500, `${forged.back?.status} ${forged.back?.headers.get("location")}`);
+  check("tampered assertion refused", !forged.err && refused(forged.back) && !(await forged.a.session())?.user, forged.err ?? `${forged.back?.status} ${forged.back?.headers.get("location")}`);
   const stranger = createMockIdp();
   const wrongKey = await (async () => {
     const a = new Agent();
@@ -572,7 +574,7 @@ await section("SSO over SAML (Node runtime, mock IdP)", async () => {
     });
     return { a, back };
   })();
-  check("response signed by another key refused", !(await wrongKey.a.session())?.user && wrongKey.back.status !== 500, wrongKey.back.status);
+  check("response signed by another key refused", refused(wrongKey.back) && !(await wrongKey.a.session())?.user, `${wrongKey.back.status} ${wrongKey.back.headers.get("location")}`);
 });
 
 await section("stripe (mock Stripe API)", async () => {

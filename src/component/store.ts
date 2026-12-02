@@ -20,6 +20,9 @@ const where = v.array(
     mode: v.optional(v.string()),
   }),
 );
+// Set when the app has triggers on this model: writes then also return the
+// rows before and after, read inside the same write so they cannot drift.
+const audit = v.optional(v.boolean());
 const writeHints = {
   // Fields Better Auth declares as indexed, unique or referenced.
   indexed: v.array(v.string()),
@@ -95,7 +98,7 @@ export const count = query({
 });
 
 export const update = mutation({
-  args: { model: v.string(), where, update: v.any(), ...writeHints },
+  args: { model: v.string(), where, update: v.any(), audit, ...writeHints },
   returns: v.any(),
   handler: async (ctx, a) => {
     const map = await ensureSlots(ctx.db, a.model, a.indexed);
@@ -104,42 +107,44 @@ export const update = mutation({
     const data = stripUndefined({ ...row.data, ...a.update });
     await assertUnique(ctx.db, a.model, data, a.unique, map, row._id);
     await ctx.db.patch(row._id, { data, rid: String(data.id), ...slotFields(map, data) });
-    return data;
+    return a.audit ? { doc: data, prev: row.data } : data;
   },
 });
 
 export const updateMany = mutation({
-  args: { model: v.string(), where, update: v.any(), ...writeHints },
-  returns: v.number(),
+  args: { model: v.string(), where, update: v.any(), audit, ...writeHints },
+  returns: v.any(),
   handler: async (ctx, a) => {
     const map = await ensureSlots(ctx.db, a.model, a.indexed);
     const rows = await findRows(ctx.db, a.model, a.where as Where[], { map });
+    const changes: { doc: unknown; prev: unknown }[] = [];
     for (const row of rows) {
       const data = stripUndefined({ ...row.data, ...a.update });
       await assertUnique(ctx.db, a.model, data, a.unique, map, row._id);
       await ctx.db.patch(row._id, { data, rid: String(data.id), ...slotFields(map, data) });
+      if (a.audit) changes.push({ doc: data, prev: row.data });
     }
-    return rows.length;
+    return a.audit ? { count: rows.length, changes } : rows.length;
   },
 });
 
 export const deleteOne = mutation({
-  args: { model: v.string(), where },
-  returns: v.null(),
+  args: { model: v.string(), where, audit },
+  returns: v.any(),
   handler: async (ctx, a) => {
     const row = await findFirst(ctx.db, a.model, a.where as Where[]);
     if (row) await ctx.db.delete(row._id);
-    return null;
+    return a.audit ? (row?.data ?? null) : null;
   },
 });
 
 export const deleteMany = mutation({
-  args: { model: v.string(), where: v.optional(where) },
-  returns: v.number(),
+  args: { model: v.string(), where: v.optional(where), audit },
+  returns: v.any(),
   handler: async (ctx, a) => {
     const rows = await findRows(ctx.db, a.model, a.where as Where[]);
     for (const row of rows) await ctx.db.delete(row._id);
-    return rows.length;
+    return a.audit ? { count: rows.length, changes: rows.map((r) => ({ prev: r.data })) } : rows.length;
   },
 });
 
@@ -162,6 +167,7 @@ export const incrementOne = mutation({
     where,
     increment: v.record(v.string(), v.number()),
     set: v.optional(v.any()),
+    audit,
     ...writeHints,
   },
   returns: v.any(),
@@ -176,7 +182,7 @@ export const incrementOne = mutation({
     const clean = stripUndefined(data);
     await assertUnique(ctx.db, a.model, clean, a.unique, map, row._id);
     await ctx.db.patch(row._id, { data: clean, ...slotFields(map, clean) });
-    return clean;
+    return a.audit ? { doc: clean, prev: row.data } : clean;
   },
 });
 

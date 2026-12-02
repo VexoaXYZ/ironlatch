@@ -72,6 +72,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          audit?: boolean;
           model: string;
           where?: Array<{
             connector?: string;
@@ -81,13 +82,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             value: any;
           }>;
         },
-        number,
+        any,
         Name
       >;
       deleteOne: FunctionReference<
         "mutation",
         "internal",
         {
+          audit?: boolean;
           model: string;
           where: Array<{
             connector?: string;
@@ -97,7 +99,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             value: any;
           }>;
         },
-        null,
+        any,
         Name
       >;
       findMany: FunctionReference<
@@ -139,6 +141,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          audit?: boolean;
           increment: Record<string, number>;
           indexed: Array<string>;
           model: string;
@@ -173,6 +176,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          audit?: boolean;
           indexed: Array<string>;
           model: string;
           unique: Array<Array<string>>;
@@ -192,6 +196,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          audit?: boolean;
           indexed: Array<string>;
           model: string;
           unique: Array<Array<string>>;
@@ -204,7 +209,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             value: any;
           }>;
         },
-        number,
+        any,
         Name
       >;
     };

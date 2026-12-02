@@ -5,9 +5,12 @@
  * Run: bun test/e2e-edges.ts rollback|cors
  */
 import { readFileSync } from "node:fs";
+import { ConvexHttpClient } from "convex/browser";
+import { api } from "../example/convex/_generated/api";
 
 const env = readFileSync(new URL("../.env.local", import.meta.url), "utf8");
 const SITE = env.match(/CONVEX_SITE_URL=(\S+)/)![1]!;
+const convex = new ConvexHttpClient(env.match(/CONVEX_URL=(\S+)/)![1]!);
 const phase = process.argv[2];
 let failures = 0;
 const check = (label: string, ok: boolean, detail = "") => {
@@ -23,6 +26,9 @@ if (phase === "rollback") {
     body: JSON.stringify({ email, password: `rb-${crypto.randomUUID()}`, name: "Rollback" }),
   });
   check("sign-up fails", res.status >= 400, `${res.status} ${(await res.text()).slice(0, 100)}`);
+  // The user trigger ran inside the failed transaction, so its row is gone too.
+  const mirror = await convex.query(api.testing.mirrored, { email });
+  check("no mirrored user left", mirror.length === 0, JSON.stringify(mirror));
   console.log(`EMAIL ${email}`);
 }
 

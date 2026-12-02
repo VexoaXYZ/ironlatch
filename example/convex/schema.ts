@@ -11,4 +11,15 @@ export default defineSchema({
     token: v.optional(v.string()),
     code: v.optional(v.string()),
   }).index("by_to_kind", ["to", "kind"]),
+  // The app's own users, mirrored from Better Auth by the triggers in auth.ts.
+  users: defineTable({
+    authId: v.string(),
+    email: v.string(),
+    name: v.string(),
+    role: v.optional(v.string()),
+    // Sessions opened so far, kept by the session trigger.
+    signIns: v.number(),
+  })
+    .index("by_authId", ["authId"])
+    .index("by_email", ["email"]),
 });

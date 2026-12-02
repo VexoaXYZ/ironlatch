@@ -29,6 +29,20 @@ export const record = internalMutation({
   },
 });
 
+/** Every mirrored `users` row for an email (more than one would be a bug). */
+export const mirrored = query({
+  args: { email: v.string() },
+  returns: v.array(v.object({ authId: v.string(), name: v.string(), role: v.optional(v.string()), signIns: v.number() })),
+  handler: async (ctx, { email }) => {
+    assertTestMode();
+    const rows = await ctx.db
+      .query("users")
+      .withIndex("by_email", (q) => q.eq("email", email))
+      .collect();
+    return rows.map((r) => ({ authId: r.authId, name: r.name, role: r.role, signIns: r.signIns }));
+  },
+});
+
 export const latest = query({
   args: { to: v.string(), kind: v.string() },
   returns: v.union(v.null(), v.object({ url: v.optional(v.string()), token: v.optional(v.string()), code: v.optional(v.string()) })),

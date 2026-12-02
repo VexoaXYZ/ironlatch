@@ -8,6 +8,7 @@ import { ConvexHttpClient } from "convex/browser";
 import { api } from "../example/convex/_generated/api";
 import Stripe from "stripe";
 import { SoftAuthenticator } from "./webauthn";
+import { createMockIdp, IDP_ENTITY, IDP_SSO } from "./saml-idp";
 
 const env = readFileSync(new URL("../.env.local", import.meta.url), "utf8");
 const CLOUD = env.match(/CONVEX_URL=(\S+)/)![1]!;
@@ -27,7 +28,9 @@ function check(label: string, ok: boolean, detail: unknown = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${label}${d ? `  ${d.slice(0, 160)}` : ""}`);
   ok ? passes++ : failures++;
 }
+// E2E_ONLY=<text> runs only the sections whose name contains it.
 async function section(name: string, fn: () => Promise<void>) {
+  if (process.env.E2E_ONLY && !name.includes(process.env.E2E_ONLY)) return;
   console.log(`\n== ${name}`);
   try {
     await fn();
@@ -468,6 +471,108 @@ await section("SSO over OIDC (Node runtime, mock IdP)", async () => {
   check("unknown SSO domain refused", missing.status >= 400 && missing.status !== 500, missing.status);
   const nothing = await new Agent().get("/definitely-not-a-route");
   check("unknown route is a 404", nothing.status === 404, nothing.status);
+});
+
+await section("users mirror (triggers)", async () => {
+  const mirror = (address: string) => convex.query(api.testing.mirrored, { email: address });
+  const a = new Agent();
+  const addr = email("mirror");
+  const password = pw();
+  // Sign-up checks Have I Been Pwned, so it runs as an action: triggers go
+  // through ironlatchTrigger. Sign-in runs as a mutation: triggers run inline.
+  const up = await signUp(a, addr, password);
+  check("sign-up", up.status === 200, up.status);
+  let rows = await mirror(addr);
+  check("sign-up mirrored once", rows.length === 1 && rows[0]!.authId === up.json?.user?.id && rows[0]!.signIns === 1, rows);
+  await a.post("/update-user", { name: "Mirror Renamed" });
+  rows = await mirror(addr);
+  check("update mirrored", rows[0]?.name === "Mirror Renamed", rows);
+  const b = new Agent();
+  await b.post("/sign-in/email", { email: addr, password });
+  rows = await mirror(addr);
+  check("session trigger counted the sign-in", rows[0]?.signIns === 2, rows);
+  const boss = email("admin+mirror");
+  await signUp(new Agent(), boss, pw());
+  check("role from a create hook is mirrored", (await mirror(boss))[0]?.role === "admin", await mirror(boss));
+  const del = await a.post("/delete-user", { password });
+  check("delete-user", del.status === 200, del.status);
+  check("delete mirrored", (await mirror(addr)).length === 0, await mirror(addr));
+});
+
+await section("SSO over SAML (Node runtime, mock IdP)", async () => {
+  const idp = createMockIdp();
+  const owner = new Agent();
+  await signUp(owner, email("samlowner"), pw());
+  const providerId = `saml-${run}`;
+  const reg = await owner.post("/sso/register", {
+    providerId,
+    issuer: IDP_ENTITY,
+    domain: `saml${run}.example.com`,
+    samlConfig: {
+      entryPoint: IDP_SSO,
+      cert: idp.cert,
+      idpMetadata: { metadata: idp.metadata },
+      spMetadata: {},
+      wantAssertionsSigned: false,
+      signatureAlgorithm: "sha256",
+      digestAlgorithm: "sha256",
+      identifierFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    },
+  });
+  check("register SAML provider", reg.status === 200, `${reg.status} ${reg.text.slice(0, 120)}`);
+  const meta = await new Agent().get(`/sso/saml2/sp/metadata?providerId=${providerId}`);
+  check("SP metadata names the ACS", meta.status === 200 && meta.text.includes(`/api/auth/sso/saml2/sp/acs/${providerId}`), meta.status);
+
+  const addr = `saml+${run}@saml${run}.example.com`;
+  const user = { email: addr, givenName: "Sam", surname: "Ell" };
+  const login = async (opts: Parameters<typeof idp.respond>[3] = {}) => {
+    const a = new Agent();
+    const start = await a.post("/sign-in/sso", { providerId, callbackURL: `${ORIGIN}/saml-home` });
+    if (start.status !== 200) return { a, err: `start ${start.status} ${start.text.slice(0, 120)}` };
+    const { acs, form } = await idp.respond(start.json.url, meta.text, user, opts);
+    // The IdP's page posts the form cross-site, as a browser would.
+    const back = await a.fetch(acs, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.saml.test" },
+      body: new URLSearchParams(form).toString(),
+    });
+    return { a, back, acs, form };
+  };
+  const first = await login();
+  check("ACS redirects to app", first.back?.status === 302 && first.back.headers.get("location") === `${ORIGIN}/saml-home`, first.err ?? `${first.back?.status} ${first.back?.headers.get("location")} ${first.back?.text.slice(0, 120)}`);
+  const s1 = await first.a.session();
+  check("signed in as SAML user", s1?.user?.email === addr && s1?.user?.name === "Sam Ell", s1?.user);
+  check("convex token for SAML user", (await first.a.get("/convex/token")).status === 200);
+  // Created inside the Node action, so the trigger ran through ironlatchTrigger.
+  const mirrored = await convex.query(api.testing.mirrored, { email: addr });
+  check("SAML user mirrored from the Node action", mirrored.length === 1 && mirrored[0]!.authId === s1?.user?.id, mirrored);
+  const second = await login();
+  check("returning SAML user keeps the same account", !!s1 && (await second.a.session())?.user?.id === s1.user.id);
+
+  // The same signed response posted again: its AuthnRequest was consumed.
+  const replay = new Agent();
+  const again = await replay.fetch(first.acs!, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.saml.test" },
+    body: new URLSearchParams(first.form!).toString(),
+  });
+  check("replayed SAML response refused", !(await replay.session())?.user && again.status !== 500, `${again.status} ${again.headers.get("location")}`);
+
+  const forged = await login({ tamper: (xml) => xml.replaceAll(addr, `boss+${run}@saml${run}.example.com`) });
+  check("tampered assertion refused", !(await forged.a.session())?.user && forged.back?.status !== 500, `${forged.back?.status} ${forged.back?.headers.get("location")}`);
+  const stranger = createMockIdp();
+  const wrongKey = await (async () => {
+    const a = new Agent();
+    const start = await a.post("/sign-in/sso", { providerId, callbackURL: `${ORIGIN}/saml-home` });
+    const { acs, form } = await stranger.respond(start.json.url, meta.text, user);
+    const back = await a.fetch(acs, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.saml.test" },
+      body: new URLSearchParams(form).toString(),
+    });
+    return { a, back };
+  })();
+  check("response signed by another key refused", !(await wrongKey.a.session())?.user && wrongKey.back.status !== 500, wrongKey.back.status);
 });
 
 await section("stripe (mock Stripe API)", async () => {

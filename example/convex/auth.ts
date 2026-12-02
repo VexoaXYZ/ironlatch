@@ -22,6 +22,8 @@ import {
 } from "better-auth/plugins";
 import { createIronlatch } from "../../src/server";
 import { components } from "./_generated/api";
+import type { DataModel } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
 
 /**
  * Test "mail provider": posts to this deployment's /test/outbox route. Calling
@@ -35,7 +37,7 @@ async function mail(msg: { to: string; kind: string; url?: string; token?: strin
   });
 }
 
-export const ironlatch = createIronlatch(components.ironlatch, {
+export const ironlatch = createIronlatch<DataModel>(components.ironlatch, {
   options: () => {
     const site = process.env.CONVEX_SITE_URL!;
     return {
@@ -158,6 +160,42 @@ export const ironlatch = createIronlatch(components.ironlatch, {
   tokenTtlSeconds: Number(process.env.IRONLATCH_TOKEN_TTL ?? 900),
   leakedPasswordCheck: process.env.IRONLATCH_LEAKED_CHECK !== "off",
   argon2: process.env.IRONLATCH_ARGON !== "off",
+  // Mirror Better Auth users into the app's own `users` table.
+  triggers: {
+    user: {
+      onCreate: async (ctx, user) => {
+        await ctx.db.insert("users", {
+          authId: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role ?? undefined,
+          signIns: 0,
+        });
+      },
+      onUpdate: async (ctx, user) => {
+        const row = await mirrorOf(ctx, user.id);
+        if (row) await ctx.db.patch(row._id, { email: user.email, name: user.name, role: user.role ?? undefined });
+      },
+      onDelete: async (ctx, user) => {
+        const row = await mirrorOf(ctx, user.id);
+        if (row) await ctx.db.delete(row._id);
+      },
+    },
+    session: {
+      onCreate: async (ctx, session) => {
+        const row = await mirrorOf(ctx, session.userId);
+        if (row) await ctx.db.patch(row._id, { signIns: row.signIns + 1 });
+      },
+    },
+  },
 });
 
-export const { ironlatchQuery, ironlatchMutation, ironlatchAction } = ironlatch.functions();
+function mirrorOf(ctx: MutationCtx, authId: string) {
+  return ctx.db
+    .query("users")
+    .withIndex("by_authId", (q) => q.eq("authId", authId))
+    .unique();
+}
+
+export const { ironlatchQuery, ironlatchMutation, ironlatchAction, ironlatchTrigger } =
+  ironlatch.functions();

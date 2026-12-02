@@ -7,6 +7,8 @@ export const requestValidator = v.object({
   body: v.union(v.string(), v.null()),
   // Rate-limit keys the HTTP route already counted and allowed for this request.
   granted: v.optional(v.array(v.string())),
+  // Function handle of `ironlatchTrigger`, for actions, which have no `ctx.db`.
+  trigger: v.optional(v.string()),
 });
 export type SerializedRequest = Infer<typeof requestValidator>;
 

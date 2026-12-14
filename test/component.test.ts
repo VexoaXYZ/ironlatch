@@ -3,7 +3,7 @@ import { convexTest } from "convex-test";
 import { hashPassword as scryptHash } from "better-auth/crypto";
 import { describe, expect, it, vi } from "vitest";
 import schema from "../src/component/schema";
-import { BACKFILL_BATCH, BACKFILL_STALE_MS } from "../src/component/lib";
+import { BACKFILL_BATCH, BACKFILL_STALE_MS, ensureSlots } from "../src/component/lib";
 import { hashPassword, needsRehash, verifyPassword } from "../src/server/password";
 import ironlatchTest from "../src/test";
 
@@ -183,17 +183,33 @@ describe("slots", () => {
     ).toMatchObject({ id: "u1-inc", n: 3 });
   });
 
-  it("handles limit 0, negative offsets and NaN safely", async () => {
+  it("handles limit 0, Infinity, negative offsets and NaN safely", async () => {
     const t = convexTest(schema, modules);
     await t.mutation(store.create, { model: "k", data: { id: "k1" }, indexed: [], unique: [] });
     expect(await t.query(store.findMany, { model: "k", limit: 0 })).toEqual([]);
     expect(await t.query(store.findMany, { model: "k", limit: Number.NaN })).toEqual([]);
+    expect(await t.query(store.findMany, { model: "k", limit: Infinity })).toHaveLength(1);
     expect(await t.query(store.findMany, { model: "k", offset: -5, limit: 1 })).toHaveLength(1);
     expect(await t.query(store.findMany, { model: "k", offset: Number.NaN, limit: 1 })).toHaveLength(1);
     expect(await t.mutation(store.pruneRateLimits, { olderThanMs: Number.NaN, limit: Number.NaN })).toEqual({
       deleted: 0,
       hasMore: false,
     });
+  });
+
+  it("can start keyset slot backfills on two models in a single transaction", async () => {
+    const t = convexTest(schema, modules);
+    const res = await t.run(async (ctx) => {
+      for (const model of ["m1", "m2"]) {
+        for (let i = 0; i < 4; i++) {
+          await ctx.db.insert("rows", { model, rid: `r${i}`, data: { id: `r${i}`, tag: `t${i}` } });
+        }
+      }
+      const a = await ensureSlots(ctx.db, "m1", ["tag"], 2);
+      const b = await ensureSlots(ctx.db, "m2", ["tag"], 2);
+      return { a: !!a.pending, b: !!b.pending };
+    });
+    expect(res).toEqual({ a: true, b: true });
   });
 
   it("backfills new slots across pages on large tables without missing rows mid-flight", async () => {

@@ -27,22 +27,29 @@ describe("isOriginTrusted", () => {
     expect(await isOriginTrusted("null", opts, req)).toBe(false);
   });
 
-  it("expands dynamic baseURL allowedHosts and fallback consistently across protocol modes", async () => {
-    const opts = {
+  it("expands dynamic baseURL allowedHosts and fallback to match Better Auth", async () => {
+    const defaultProto = {
       baseURL: {
-        allowedHosts: ["myapp.com", "*.vercel.app", "localhost:3000", "[::1]:3000"],
-        protocol: "auto" as const,
+        allowedHosts: ["myapp.com", "*.vercel.app", "localhost:3000", "127.0.0.2:3000", "[::1]:3000"],
         fallback: "https://dep.convex.site",
       },
     };
-    expect(await isOriginTrusted("https://myapp.com", opts, req)).toBe(true);
-    expect(await isOriginTrusted("http://myapp.com", opts, req)).toBe(false);
-    expect(await isOriginTrusted("https://pr-12.vercel.app", opts, req)).toBe(true);
-    expect(await isOriginTrusted("http://localhost:3000", opts, req)).toBe(true);
-    expect(await isOriginTrusted("https://localhost:3000", opts, req)).toBe(true);
-    expect(await isOriginTrusted("http://[::1]:3000", opts, req)).toBe(true);
-    expect(await isOriginTrusted("https://dep.convex.site", opts, req)).toBe(true);
-    expect(await isOriginTrusted("https://other.com", opts, req)).toBe(false);
+    expect(await isOriginTrusted("https://myapp.com", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("http://myapp.com", defaultProto, req)).toBe(false);
+    expect(await isOriginTrusted("https://pr-12.vercel.app", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("http://localhost:3000", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("https://localhost:3000", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("http://127.0.0.2:3000", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("http://[::1]:3000", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("https://dep.convex.site", defaultProto, req)).toBe(true);
+    expect(await isOriginTrusted("https://other.com", defaultProto, req)).toBe(false);
+
+    // Explicit protocol: "auto" allows both http and https, matching Better Auth.
+    const autoProto = {
+      baseURL: { allowedHosts: ["myapp.com"], protocol: "auto" as const },
+    };
+    expect(await isOriginTrusted("https://myapp.com", autoProto, req)).toBe(true);
+    expect(await isOriginTrusted("http://myapp.com", autoProto, req)).toBe(true);
   });
 
   it("honors trustedOrigins callback and BETTER_AUTH_TRUSTED_ORIGINS", async () => {

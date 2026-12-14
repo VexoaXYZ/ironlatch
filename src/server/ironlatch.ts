@@ -143,7 +143,12 @@ function isLoopbackHost(host: string) {
   } else if (name.indexOf(":") === name.lastIndexOf(":")) {
     name = name.replace(/:\d+$/, "");
   }
-  return name === "localhost" || name === "127.0.0.1" || name === "::1" || name.endsWith(".localhost");
+  return (
+    name === "localhost" ||
+    name === "::1" ||
+    name.endsWith(".localhost") ||
+    /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(name)
+  );
 }
 
 function normalizeOrigin(value: string) {
@@ -187,7 +192,7 @@ export async function isOriginTrusted(
         list.push(h);
       } else {
         if (!proto || proto === "https" || proto === "auto") list.push(`https://${h}`);
-        if (proto === "http" || isLoopbackHost(h)) list.push(`http://${h}`);
+        if (proto === "http" || proto === "auto" || isLoopbackHost(h)) list.push(`http://${h}`);
       }
     }
     if (base.fallback) {

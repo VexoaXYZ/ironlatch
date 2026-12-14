@@ -85,7 +85,7 @@ export const findMany = query({
     const offset =
       a.offset !== undefined && Number.isFinite(a.offset) ? Math.max(0, Math.floor(a.offset)) : 0;
     const limit =
-      a.limit === undefined
+      a.limit === undefined || a.limit === Infinity
         ? undefined
         : Number.isFinite(a.limit)
           ? Math.max(0, Math.floor(a.limit))
@@ -294,10 +294,14 @@ export const backfillSlots = internalMutation({
         if (doc) await ctx.db.patch(id, { ready: true, backfillUpdatedAt: undefined });
       }
     } else {
+      // Refresh the heartbeat at most once a minute so concurrent writes on
+      // hot models (like session) do not hit OCC conflicts on every batch.
       const now = Date.now();
       for (const id of a.slotIds) {
         const doc = await ctx.db.get(id);
-        if (doc) await ctx.db.patch(id, { backfillUpdatedAt: now });
+        if (doc && now - (doc.backfillUpdatedAt ?? 0) >= 60_000) {
+          await ctx.db.patch(id, { backfillUpdatedAt: now });
+        }
       }
       await ctx.scheduler.runAfter(0, internal.store.backfillSlots, {
         model: a.model,

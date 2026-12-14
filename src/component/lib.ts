@@ -88,6 +88,8 @@ export function matches(data: Record<string, unknown>, where: Where[] = []) {
 // ---------------------------------------------------------------- slots
 
 export const BACKFILL_BATCH = 500;
+/** If a scheduled backfill stops making progress for this long, restart it. */
+export const BACKFILL_STALE_MS = 5 * 60 * 1000;
 
 /** Ready slot assignments: safe to use for indexed reads. */
 export async function loadSlots(db: Reader, model: string): Promise<SlotMap> {
@@ -122,15 +124,17 @@ export type EnsureSlotsResult = {
   writeMap: SlotMap;
   /** Only backfilled slots (use for indexed reads / `assertUnique`). */
   readMap: SlotMap;
-  /** Present when existing rows exceed `batch` and need background backfill. */
-  pending?: { cursor: string; slotIds: Id<"slotMap">[] };
+  /** Present when existing rows need a scheduled keyset backfill (or stale restart). */
+  pending?: { afterRid: string | null; slotIds: Id<"slotMap">[] };
 };
 
 /**
  * Assigns slots to indexed fields that have none yet. Assignments are never
- * moved. When existing rows fit in one batch, they are backfilled in the same
- * transaction; on large tables, the new slots stay unread (`ready: false`)
- * until a scheduled backfill finishes.
+ * moved. Uses keyset pagination over `by_rid` (never `.paginate()`, so
+ * multiple models can backfill in one transaction). When existing rows fit in
+ * one batch, they are backfilled inline; on large tables, new slots stay
+ * unread (`ready: false`) until a scheduled backfill finishes, and stalled
+ * backfills are automatically restarted.
  */
 export async function ensureSlots(
   db: Writer,
@@ -138,6 +142,7 @@ export async function ensureSlots(
   fields: string[],
   batch = BACKFILL_BATCH,
 ): Promise<EnsureSlotsResult> {
+  const now = Date.now();
   const existing = await db
     .query("slotMap")
     .withIndex("by_model", (q) => q.eq("model", model))
@@ -156,25 +161,53 @@ export async function ensureSlots(
     used.add(SLOTS[free]!);
     added.push({ field, slot: free });
   }
-  if (added.length === 0) return { writeMap, readMap };
 
-  const page = await db
+  const stale = existing.filter(
+    (r) => r.ready === false && now - (r.backfillUpdatedAt ?? 0) >= BACKFILL_STALE_MS,
+  );
+  if (added.length === 0) {
+    if (stale.length === 0) return { writeMap, readMap };
+    const slotIds = stale.map((r) => r._id);
+    for (const id of slotIds) await db.patch(id, { backfillUpdatedAt: now });
+    return { writeMap, readMap, pending: { afterRid: null, slotIds } };
+  }
+
+  const rows = await db
     .query("rows")
     .withIndex("by_rid", (q) => q.eq("model", model))
-    .paginate({ numItems: batch, cursor: null });
-  for (const row of page.page) await db.patch(row._id, slotFields(writeMap, row.data));
+    .take(batch + 1);
+  const hasMore = rows.length > batch;
+  const page = hasMore ? rows.slice(0, batch) : rows;
+  for (const row of page) await db.patch(row._id, slotFields(writeMap, row.data));
 
-  const ready = page.isDone;
+  const ready = !hasMore;
   const slotIds: Id<"slotMap">[] = [];
   for (const item of added) {
-    const id = await db.insert("slotMap", { model, field: item.field, slot: item.slot, ready });
+    const id = await db.insert("slotMap", {
+      model,
+      field: item.field,
+      slot: item.slot,
+      ready,
+      backfillUpdatedAt: ready ? undefined : now,
+    });
     slotIds.push(id);
     if (ready) readMap.set(item.field, SLOTS[item.slot]!);
+  }
+  if (stale.length > 0) {
+    for (const r of stale) {
+      if (ready) {
+        await db.patch(r._id, { ready: true, backfillUpdatedAt: undefined });
+        readMap.set(r.field, SLOTS[r.slot]!);
+      } else {
+        await db.patch(r._id, { backfillUpdatedAt: now });
+        slotIds.push(r._id);
+      }
+    }
   }
   return {
     writeMap,
     readMap,
-    pending: ready ? undefined : { cursor: page.continueCursor, slotIds },
+    pending: ready ? undefined : { afterRid: page.at(-1)?.rid ?? null, slotIds },
   };
 }
 

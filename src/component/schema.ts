@@ -46,6 +46,7 @@ export default defineSchema({
     field: v.string(),
     slot: v.number(),
     ready: v.optional(v.boolean()),
+    backfillUpdatedAt: v.optional(v.number()),
   }).index("by_model", ["model", "field"]),
 
   rateLimits: defineTable({

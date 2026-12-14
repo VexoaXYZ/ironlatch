@@ -93,9 +93,14 @@ export function createConvexTokens(authClient: AuthClientLike, opts: { initialTo
         return result?.sid === sessionId ? result.token : null;
       };
     },
-    /** True when the server-rendered seed token is present and not near expiry. */
+    /**
+     * True when a structurally valid server-rendered seed token is present.
+     * Deliberately independent of `Date.now()` so SSR and client hydration
+     * compute the same initial loading state; `forSession(null)` still checks
+     * expiry before handing the token to Convex.
+     */
     hasSeed() {
-      return usable(seed);
+      return seed !== null && seed.exp > 0;
     },
     /** Stop standing in with the server-rendered token: the session has loaded. */
     dropSeed() {

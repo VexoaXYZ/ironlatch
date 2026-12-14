@@ -13,13 +13,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
       - name: Verify strict Node ESM imports
         run: >
-          node -e "for (const p of [
+          node --input-type=module -e "for (const p of [
             './dist/server/index.js',
             './dist/client/index.js',
             './dist/proxy/index.js',

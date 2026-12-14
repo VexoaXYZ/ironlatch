@@ -27,10 +27,11 @@ describe("isOriginTrusted", () => {
     expect(await isOriginTrusted("null", opts, req)).toBe(false);
   });
 
-  it("expands dynamic baseURL allowedHosts and fallback", async () => {
+  it("expands dynamic baseURL allowedHosts and fallback consistently across protocol modes", async () => {
     const opts = {
       baseURL: {
-        allowedHosts: ["myapp.com", "*.vercel.app", "localhost:3000"],
+        allowedHosts: ["myapp.com", "*.vercel.app", "localhost:3000", "[::1]:3000"],
+        protocol: "auto" as const,
         fallback: "https://dep.convex.site",
       },
     };
@@ -39,6 +40,7 @@ describe("isOriginTrusted", () => {
     expect(await isOriginTrusted("https://pr-12.vercel.app", opts, req)).toBe(true);
     expect(await isOriginTrusted("http://localhost:3000", opts, req)).toBe(true);
     expect(await isOriginTrusted("https://localhost:3000", opts, req)).toBe(true);
+    expect(await isOriginTrusted("http://[::1]:3000", opts, req)).toBe(true);
     expect(await isOriginTrusted("https://dep.convex.site", opts, req)).toBe(true);
     expect(await isOriginTrusted("https://other.com", opts, req)).toBe(false);
   });

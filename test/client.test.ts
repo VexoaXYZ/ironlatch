@@ -107,7 +107,11 @@ describe("createConvexTokens", () => {
     valid.dropSeed();
     expect(valid.hasSeed()).toBe(false);
 
-    expect(createConvexTokens(fakeAuth([]), { initialToken: jwt("s1", 10) }).hasSeed()).toBe(false);
+    // Near-expiry seed is still structurally valid (avoids SSR hydration
+    // mismatch), while forSession still refuses to send it without refreshing.
+    const nearExpiry = createConvexTokens(fakeAuth([null]), { initialToken: jwt("s1", 10) });
+    expect(nearExpiry.hasSeed()).toBe(true);
+    expect(await nearExpiry.forSession(null)()).toBeNull();
     expect(createConvexTokens(fakeAuth([]), { initialToken: "not-a-jwt" }).hasSeed()).toBe(false);
 
     // UTF-8 payload claim (e.g. non-ASCII user metadata) decodes cleanly.
@@ -200,7 +204,7 @@ describe("authProxy", () => {
     expect([...seen[1]!.headers.keys()].filter((k) => k.startsWith("x-ironlatch-"))).toEqual([]);
   });
 
-  it("getToken asks the deployment with the request's cookies and forwards proxy headers", async () => {
+  it("getToken asks the deployment with the request's cookies and respects trustForwardedHost", async () => {
     const seen: Headers[] = [];
     vi.stubGlobal(
       "fetch",
@@ -214,28 +218,48 @@ describe("authProxy", () => {
       }),
     );
     const opts = { convexSiteUrl: "https://dep.convex.site", proxySecret: "s3cret" };
+    // Default (trustForwardedHost off): ignores spoofed x-forwarded-host/proto.
     expect(
       await getToken(
         {
           headers: new Headers({
             cookie: "s=1",
-            "x-forwarded-host": "app.example.com",
-            "x-forwarded-proto": "https",
+            host: "real.example.com",
+            "x-forwarded-host": "attacker.vercel.app",
+            "x-forwarded-proto": "http",
             "x-forwarded-for": "6.6.6.6, 203.0.113.7, ",
           }),
         },
         opts,
       ),
     ).toBe("t");
-    expect(seen[0]!.get("x-ironlatch-forwarded-host")).toBe("app.example.com");
-    expect(seen[0]!.get("x-ironlatch-forwarded-proto")).toBe("https");
+    expect(seen[0]!.get("x-ironlatch-forwarded-host")).toBe("real.example.com");
+    expect(seen[0]!.get("x-ironlatch-forwarded-proto")).toBeNull();
     expect(seen[0]!.get("x-ironlatch-client-ip")).toBe("203.0.113.7");
+
+    // Opt-in trustForwardedHost: uses proxy's forwarded host/proto.
+    expect(
+      await getToken(
+        {
+          headers: new Headers({
+            cookie: "s=1",
+            host: "localhost:3000",
+            "x-forwarded-host": "app.example.com",
+            "x-forwarded-proto": "https",
+          }),
+        },
+        { ...opts, trustForwardedHost: true },
+      ),
+    ).toBe("t");
+    expect(seen[1]!.get("x-ironlatch-forwarded-host")).toBe("app.example.com");
+    expect(seen[1]!.get("x-ironlatch-forwarded-proto")).toBe("https");
+
     expect(await getToken({ headers: new Headers({ cookie: "s=2" }) }, opts)).toBeNull();
     expect(await getToken({ headers: new Headers({ cookie: "s=badjson" }) }, opts)).toBeNull();
     expect(await getToken({ headers: new Headers() }, opts)).toBeNull();
   });
 
-  it("prefers reverse-proxy forwarded host/proto, normalizes basePath, and rejects .convex.cloud", async () => {
+  it("ignores spoofed x-forwarded-host by default, honors trustForwardedHost when opted in, and rejects .convex.cloud", async () => {
     const seen: { url: string; headers: Headers; body: unknown }[] = [];
     vi.stubGlobal(
       "fetch",
@@ -244,14 +268,34 @@ describe("authProxy", () => {
         return new Response(null, { status: 204 });
       }),
     );
-    const proxy = authProxy({
+    const defaultProxy = authProxy({
       convexSiteUrl: "https://dep.convex.site/",
       basePath: "/api/auth/",
       proxySecret: "s3cret",
     });
-    // Behind Nginx/ALB/Fly: internal request.url is http://localhost:3000,
-    // public host and proto arrive via x-forwarded-*.
-    await proxy(
+    // Default: client-supplied x-forwarded-host/proto cannot spoof request.url.
+    await defaultProxy(
+      new Request("https://app.example/api/auth/session", {
+        method: "DELETE",
+        headers: {
+          "x-forwarded-host": "attacker.vercel.app",
+          "x-forwarded-proto": "http",
+        },
+      }),
+    );
+    expect(seen[0]!.url).toBe("https://dep.convex.site/api/auth/session");
+    expect(seen[0]!.headers.get("x-ironlatch-forwarded-host")).toBe("app.example");
+    expect(seen[0]!.headers.get("x-ironlatch-forwarded-proto")).toBe("https");
+    expect(seen[0]!.body).toBeUndefined();
+
+    // Explicit opt-in behind a reverse proxy that strips/overwrites x-forwarded-*.
+    const trustedProxy = authProxy({
+      convexSiteUrl: "https://dep.convex.site/",
+      basePath: "/api/auth/",
+      proxySecret: "s3cret",
+      trustForwardedHost: true,
+    });
+    await trustedProxy(
       new Request("http://localhost:3000/api/auth/session", {
         method: "DELETE",
         headers: {
@@ -260,10 +304,8 @@ describe("authProxy", () => {
         },
       }),
     );
-    expect(seen[0]!.url).toBe("https://dep.convex.site/api/auth/session");
-    expect(seen[0]!.headers.get("x-ironlatch-forwarded-host")).toBe("myapp.com");
-    expect(seen[0]!.headers.get("x-ironlatch-forwarded-proto")).toBe("https");
-    expect(seen[0]!.body).toBeUndefined();
+    expect(seen[1]!.headers.get("x-ironlatch-forwarded-host")).toBe("myapp.com");
+    expect(seen[1]!.headers.get("x-ironlatch-forwarded-proto")).toBe("https");
 
     // Passing .convex.cloud instead of .convex.site fails loudly with guidance.
     await expect(

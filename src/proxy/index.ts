@@ -31,6 +31,15 @@ export type ProxyOptions = {
    * header here instead (for example `cf-connecting-ip` behind Cloudflare).
    */
   clientIp?: (request: { headers: HeadersLike }) => string | null;
+  /**
+   * Trust `x-forwarded-host` and `x-forwarded-proto` from a reverse proxy in
+   * front of this app when naming the app's public origin to Convex. Off by
+   * default (uses `request.url` / `host`) because proxies such as nginx pass
+   * client-supplied `x-forwarded-host` headers through untouched unless
+   * explicitly overwritten. Only enable when your proxy guarantees those
+   * headers cannot come from visitors.
+   */
+  trustForwardedHost?: boolean;
 };
 
 const env = (name: string) =>
@@ -40,9 +49,13 @@ function lastHeader(headers: HeadersLike, name: string): string | null {
   return headers.get(name)?.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? null;
 }
 
-function forwardedOrigin(headers: HeadersLike, url?: URL) {
-  const host = lastHeader(headers, "x-forwarded-host") || url?.host || headers.get("host")?.trim() || null;
-  const rawProto = lastHeader(headers, "x-forwarded-proto")?.toLowerCase();
+function forwardedOrigin(headers: HeadersLike, url: URL | undefined, trustForwarded: boolean) {
+  const host =
+    (trustForwarded ? lastHeader(headers, "x-forwarded-host") : null) ||
+    url?.host ||
+    headers.get("host")?.trim() ||
+    null;
+  const rawProto = trustForwarded ? lastHeader(headers, "x-forwarded-proto")?.toLowerCase() : null;
   const proto =
     rawProto === "http" || rawProto === "https"
       ? rawProto
@@ -67,6 +80,7 @@ function settings(opts: ProxyOptions) {
     site: normalized,
     basePath: (opts.basePath ?? "/api/auth").replace(/\/+$/, ""),
     secret: opts.proxySecret ?? env("IRONLATCH_PROXY_SECRET"),
+    trustForwardedHost: opts.trustForwardedHost === true,
     clientIp:
       opts.clientIp ??
       // The last entry is the one the nearest proxy added; earlier ones can
@@ -90,7 +104,7 @@ function forwardHeaders(from: Headers, s: ReturnType<typeof settings>, request: 
   if (s.secret) {
     // Convex replaces x-forwarded-*, so these carry the visitor's IP and this
     // app's host; the deployment trusts them only with the secret.
-    const { host, proto } = forwardedOrigin(request.headers, new URL(request.url));
+    const { host, proto } = forwardedOrigin(request.headers, new URL(request.url), s.trustForwardedHost);
     headers.set("x-ironlatch-proxy", s.secret);
     if (host) headers.set("x-ironlatch-forwarded-host", host);
     if (proto) headers.set("x-ironlatch-forwarded-proto", proto);
@@ -142,7 +156,7 @@ export async function getToken(
   const headers = new Headers({ cookie });
   if (s.secret) {
     const url = request.url ? new URL(request.url) : undefined;
-    const { host, proto } = forwardedOrigin(request.headers, url);
+    const { host, proto } = forwardedOrigin(request.headers, url, s.trustForwardedHost);
     headers.set("x-ironlatch-proxy", s.secret);
     if (host) headers.set("x-ironlatch-forwarded-host", host);
     if (proto) headers.set("x-ironlatch-forwarded-proto", proto);

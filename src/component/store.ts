@@ -38,7 +38,7 @@ async function prepareSlots(ctx: MutationCtx, model: string, indexed: string[]) 
   if (res.pending) {
     await ctx.scheduler.runAfter(0, internal.store.backfillSlots, {
       model,
-      cursor: res.pending.cursor,
+      afterRid: res.pending.afterRid,
       slotIds: res.pending.slotIds,
     });
   }
@@ -82,8 +82,14 @@ export const findMany = query({
   },
   returns: v.array(v.any()),
   handler: async (ctx, a) => {
-    const offset = Math.max(0, a.offset ?? 0);
-    const limit = a.limit === undefined ? undefined : Math.max(0, a.limit);
+    const offset =
+      a.offset !== undefined && Number.isFinite(a.offset) ? Math.max(0, Math.floor(a.offset)) : 0;
+    const limit =
+      a.limit === undefined
+        ? undefined
+        : Number.isFinite(a.limit)
+          ? Math.max(0, Math.floor(a.limit))
+          : 0;
     // Sorting needs every match before slicing; without it we stop early.
     const rows = await findRows(ctx.db, a.model, a.where as Where[], {
       limit: a.sortBy ? undefined : limit,
@@ -247,8 +253,10 @@ export const pruneRateLimits = mutation({
   },
   returns: v.object({ deleted: v.number(), hasMore: v.boolean() }),
   handler: async (ctx, a) => {
-    const olderThanMs = Math.max(0, a.olderThanMs ?? 24 * 60 * 60 * 1000);
-    const limit = Math.max(1, Math.min(1000, a.limit ?? 500));
+    const rawOlder = a.olderThanMs ?? 24 * 60 * 60 * 1000;
+    const olderThanMs = Number.isFinite(rawOlder) ? Math.max(0, rawOlder) : 24 * 60 * 60 * 1000;
+    const rawLimit = a.limit ?? 500;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1000, Math.floor(rawLimit))) : 500;
     const cutoff = Date.now() - olderThanMs;
     const rows = await ctx.db
       .query("rateLimits")
@@ -261,27 +269,39 @@ export const pruneRateLimits = mutation({
   },
 });
 
-/** Paginated slot backfill scheduled when a large table gains an indexed field. */
+/** Keyset-paginated slot backfill scheduled when a large table gains an indexed field. */
 export const backfillSlots = internalMutation({
   args: {
     model: v.string(),
-    cursor: v.string(),
+    afterRid: v.union(v.string(), v.null()),
     slotIds: v.array(v.id("slotMap")),
   },
   returns: v.null(),
   handler: async (ctx, a) => {
     const writeMap = await loadAllSlots(ctx.db, a.model);
-    const page = await ctx.db
+    const rows = await ctx.db
       .query("rows")
-      .withIndex("by_rid", (q) => q.eq("model", a.model))
-      .paginate({ numItems: BACKFILL_BATCH, cursor: a.cursor });
-    for (const row of page.page) await ctx.db.patch(row._id, slotFields(writeMap, row.data));
-    if (page.isDone) {
-      for (const id of a.slotIds) await ctx.db.patch(id, { ready: true });
+      .withIndex("by_rid", (q) =>
+        a.afterRid === null ? q.eq("model", a.model) : q.eq("model", a.model).gt("rid", a.afterRid),
+      )
+      .take(BACKFILL_BATCH + 1);
+    const hasMore = rows.length > BACKFILL_BATCH;
+    const page = hasMore ? rows.slice(0, BACKFILL_BATCH) : rows;
+    for (const row of page) await ctx.db.patch(row._id, slotFields(writeMap, row.data));
+    if (!hasMore) {
+      for (const id of a.slotIds) {
+        const doc = await ctx.db.get(id);
+        if (doc) await ctx.db.patch(id, { ready: true, backfillUpdatedAt: undefined });
+      }
     } else {
+      const now = Date.now();
+      for (const id of a.slotIds) {
+        const doc = await ctx.db.get(id);
+        if (doc) await ctx.db.patch(id, { backfillUpdatedAt: now });
+      }
       await ctx.scheduler.runAfter(0, internal.store.backfillSlots, {
         model: a.model,
-        cursor: page.continueCursor,
+        afterRid: page.at(-1)!.rid,
         slotIds: a.slotIds,
       });
     }

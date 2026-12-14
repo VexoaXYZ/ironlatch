@@ -137,7 +137,12 @@ const LEARN_MAX = 256;
 const REHASH_PATHS = new Set(["/sign-in/email", "/sign-in/username", "/sign-in/phone-number"]);
 
 function isLoopbackHost(host: string) {
-  const name = host.replace(/^\[|\](:\d+)?$|:\d+$/g, "").toLowerCase();
+  let name = host.toLowerCase();
+  if (name.startsWith("[")) {
+    name = name.replace(/^\[|\](:\d+)?$/g, "");
+  } else if (name.indexOf(":") === name.lastIndexOf(":")) {
+    name = name.replace(/:\d+$/, "");
+  }
   return name === "localhost" || name === "127.0.0.1" || name === "::1" || name.endsWith(".localhost");
 }
 
@@ -182,7 +187,7 @@ export async function isOriginTrusted(
         list.push(h);
       } else {
         if (!proto || proto === "https" || proto === "auto") list.push(`https://${h}`);
-        if (proto === "http" || proto === "auto" || isLoopbackHost(h)) list.push(`http://${h}`);
+        if (proto === "http" || isLoopbackHost(h)) list.push(`http://${h}`);
       }
     }
     if (base.fallback) {
@@ -589,15 +594,17 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       };
       const corsHeaders = async (request: Request) => {
         const headers = new Headers();
+        if (opts.cors === false) return headers;
+        // Always vary on Origin when CORS is enabled so caches do not mix
+        // trusted and untrusted responses.
+        headers.set("vary", "Origin");
         const origin = request.headers.get("origin");
         if (
-          opts.cors !== false &&
           origin &&
           (await isOriginTrusted(origin, config.options(), request, process.env.CONVEX_SITE_URL))
         ) {
           headers.set("access-control-allow-origin", origin);
           headers.set("access-control-allow-credentials", "true");
-          headers.set("vary", "Origin");
         }
         return headers;
       };
@@ -648,7 +655,11 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
             if (data?.ironlatch === "escalate") {
               mode = higher(mode, data.to);
-              remember(key, mode);
+              // Never pin a mutation-only route (like /convex/token) to an
+              // action after a one-off escalation.
+              if (!(ROUTE_HINTS[path] === "mutation" && isAction(mode))) {
+                remember(key, mode);
+              }
               continue;
             }
             if (data?.ironlatch === "ratelimit") {
@@ -683,7 +694,9 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
 
       const preflight = httpActionGeneric(async (_ctx, request) => {
         const headers = await corsHeaders(request);
-        if (!headers.has("access-control-allow-origin")) return new Response(null, { status: 403 });
+        if (!headers.has("access-control-allow-origin")) {
+          return new Response(null, { status: 403, headers });
+        }
         headers.set("access-control-allow-methods", [...METHODS, "OPTIONS"].join(", "));
         headers.set(
           "access-control-allow-headers",

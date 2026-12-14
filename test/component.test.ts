@@ -3,7 +3,7 @@ import { convexTest } from "convex-test";
 import { hashPassword as scryptHash } from "better-auth/crypto";
 import { describe, expect, it, vi } from "vitest";
 import schema from "../src/component/schema";
-import { BACKFILL_BATCH } from "../src/component/lib";
+import { BACKFILL_BATCH, BACKFILL_STALE_MS } from "../src/component/lib";
 import { hashPassword, needsRehash, verifyPassword } from "../src/server/password";
 import ironlatchTest from "../src/test";
 
@@ -183,11 +183,17 @@ describe("slots", () => {
     ).toMatchObject({ id: "u1-inc", n: 3 });
   });
 
-  it("handles limit 0 and negative offsets safely in findMany", async () => {
+  it("handles limit 0, negative offsets and NaN safely", async () => {
     const t = convexTest(schema, modules);
     await t.mutation(store.create, { model: "k", data: { id: "k1" }, indexed: [], unique: [] });
     expect(await t.query(store.findMany, { model: "k", limit: 0 })).toEqual([]);
+    expect(await t.query(store.findMany, { model: "k", limit: Number.NaN })).toEqual([]);
     expect(await t.query(store.findMany, { model: "k", offset: -5, limit: 1 })).toHaveLength(1);
+    expect(await t.query(store.findMany, { model: "k", offset: Number.NaN, limit: 1 })).toHaveLength(1);
+    expect(await t.mutation(store.pruneRateLimits, { olderThanMs: Number.NaN, limit: Number.NaN })).toEqual({
+      deleted: 0,
+      hasMore: false,
+    });
   });
 
   it("backfills new slots across pages on large tables without missing rows mid-flight", async () => {
@@ -234,6 +240,39 @@ describe("slots", () => {
         where: [{ field: "tag", operator: "eq", value: `t${total - 1}` }],
       });
       expect(tailAfter?.id).toBe(`r${String(total - 1).padStart(4, "0")}`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restarts a stalled slot backfill on the next write", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = convexTest(schema, modules);
+      await t.run(async (ctx) => {
+        await ctx.db.insert("rows", { model: "stalled", rid: "a", data: { id: "a", tag: "old" } });
+        await ctx.db.insert("slotMap", {
+          model: "stalled",
+          field: "tag",
+          slot: 0,
+          ready: false,
+          backfillUpdatedAt: Date.now() - BACKFILL_STALE_MS - 1_000,
+        });
+      });
+
+      expect(await t.query(store.slots, { model: "stalled" })).toEqual({});
+      await t.mutation(store.create, {
+        model: "stalled",
+        data: { id: "b", tag: "new" },
+        indexed: ["tag"],
+        unique: [],
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+      expect(await t.query(store.slots, { model: "stalled" })).toEqual({ tag: "s0" });
+      const rows = await t.run((ctx) => ctx.db.query("rows").collect());
+      expect(rows.find((r) => r.rid === "a")?.s0).toBe("old");
+      expect(rows.find((r) => r.rid === "b")?.s0).toBe("new");
     } finally {
       vi.useRealTimers();
     }

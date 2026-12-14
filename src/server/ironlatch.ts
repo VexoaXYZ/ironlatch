@@ -65,8 +65,10 @@ export type IronlatchConfig<DM extends GenericDataModel = GenericDataModel> = {
    */
   triggers?: Record<string, ModelTriggers<DM>>;
   /**
-   * Your Better Auth options, minus `database`. Called per request, so read
-   * secrets from `process.env` here.
+   * Your Better Auth options, minus `database`. Evaluated lazily once per
+   * Convex isolate and reused by every Better Auth instance in that isolate
+   * (including the plugin objects it returns). Read secrets from `process.env`
+   * here; do not compute per-request state here.
    */
   options: () => Omit<BetterAuthOptions, "database">;
   /** Convex token lifetime. Default 900 seconds. Convex allows at most 3600. */
@@ -422,8 +424,16 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       telemetry: { enabled: false, ...user.telemetry },
       logger: {
         ...user.logger,
-        log: (level, message, ...args) =>
-          escalationLog(getActive().state, user.logger)(level, message, ...args),
+        log: (level, message, ...args) => {
+          if (slot.active) {
+            escalationLog(slot.active.state, user.logger)(level, message, ...args);
+          } else if (user.logger?.log) {
+            user.logger.log(level, message, ...args);
+          } else if (!user.logger?.disabled) {
+            const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+            out("[Better Auth]", message, ...args);
+          }
+        },
       },
       advanced: {
         ...user.advanced,
@@ -776,6 +786,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
             secret: user.secret,
             baseURL: user.baseURL ?? process.env.CONVEX_SITE_URL,
             basePath: user.basePath,
+            disabledPaths: user.disabledPaths,
             advanced: user.advanced,
             database: createSentinelAdapter(() => {}, PROBE_DONE),
             rateLimit: {

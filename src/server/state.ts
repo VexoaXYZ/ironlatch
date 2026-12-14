@@ -23,6 +23,12 @@ export class RequestState {
   escalateTo: Mode | null = null;
   reason = "";
   rollback = false;
+  /** Set when password verification matched a legacy scrypt hash that should be upgraded to Argon2id. */
+  rehashNeeded = false;
+  /** Per-request read cache (queries and mutations only, where Convex guarantees snapshot isolation). */
+  reads: Map<string, Map<string, unknown>> | null = null;
+  /** Per-model write generation so an in-flight read never caches pre-write data. */
+  readGen: Map<string, number> | null = null;
   /** Better Auth background tasks; awaited before the Convex function returns. */
   background: Promise<unknown>[] = [];
   /**

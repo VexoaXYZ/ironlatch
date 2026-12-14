@@ -24,7 +24,9 @@ import {
 import { ConvexError, v } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import {
-  ironlatchAdapter,
+  createPooledAdapter,
+  createSentinelAdapter,
+  type ActiveAdapterEnv,
   type StoreCaller,
   type TriggerEvent,
   type TriggerSink,
@@ -63,8 +65,10 @@ export type IronlatchConfig<DM extends GenericDataModel = GenericDataModel> = {
    */
   triggers?: Record<string, ModelTriggers<DM>>;
   /**
-   * Your Better Auth options, minus `database`. Called per request, so read
-   * secrets from `process.env` here.
+   * Your Better Auth options, minus `database`. Evaluated lazily once per
+   * Convex isolate and reused by every Better Auth instance in that isolate
+   * (including the plugin objects it returns). Read secrets from `process.env`
+   * here; do not compute per-request state here.
    */
   options: () => Omit<BetterAuthOptions, "database">;
   /** Convex token lifetime. Default 900 seconds. Convex allows at most 3600. */
@@ -90,6 +94,20 @@ export type IronlatchFunctions = {
   /** Needed when `triggers` is set. */
   ironlatchTrigger?: FunctionReference<"mutation", "internal">;
 };
+
+type ActiveRun = ActiveAdapterEnv & {
+  sign?: Signer;
+  granted: string[];
+};
+
+type PooledAuth = {
+  auth: ReturnType<typeof betterAuth>;
+  slot: { active: ActiveRun | null };
+};
+
+// Sentinel errors for the httpAction fast paths (never logged or returned).
+const PROBE_DONE = new Error("ironlatch: probe done");
+const FAST_NEEDS_DB = new Error("ironlatch: fast path needs db");
 
 type Signer = (claims: { sub: string; sid: string }) => Promise<string>;
 
@@ -247,6 +265,26 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
   const audience = config.audience ?? "ironlatch";
   const useArgon = config.argon2 !== false;
 
+  // Lazily evaluate `config.options()` once per isolate so hot paths
+  // (`getSession`, CORS, cached Better Auth instances) do not re-instantiate
+  // plugins on every call. `process.env` is immutable within a Convex isolate.
+  let cachedUserOptions: Omit<BetterAuthOptions, "database"> | null = null;
+  const getUserOptions = () => (cachedUserOptions ??= config.options());
+
+  let cachedSessionMeta: { model: string; userId: string; expiresAt: string } | null = null;
+  const getSessionMeta = () => {
+    if (!cachedSessionMeta) {
+      const s = getUserOptions().session;
+      const fields = s?.fields as Record<string, string> | undefined;
+      cachedSessionMeta = {
+        model: s?.modelName ?? "session",
+        userId: fields?.userId ?? "userId",
+        expiresAt: fields?.expiresAt ?? "expiresAt",
+      };
+    }
+    return cachedSessionMeta;
+  };
+
   async function dispatch(ctx: GenericMutationCtx<DM>, e: TriggerEvent) {
     const t = config.triggers?.[e.model];
     if (e.op === "create") await t?.onCreate?.(ctx, e.doc!);
@@ -281,7 +319,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     };
   }
 
-  function ironlatchPlugin(state: RequestState, sign: Signer | undefined) {
+  function ironlatchPlugin(getActive: () => ActiveRun, hasCustomVerify: boolean) {
     return {
       id: "ironlatch",
       endpoints: {
@@ -289,6 +327,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
           "/convex/token",
           { method: "GET" },
           async (c) => {
+            const { state, sign } = getActive();
             // Never mint from the cookie cache: a revoked session must not get a token.
             const session = await getSessionFromCtx(c, { disableCookieCache: true });
             if (!session) throw new APIError("UNAUTHORIZED");
@@ -298,7 +337,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
                   "ironlatch: /convex/token requires mutation mode to sign JWTs (avoid network calls in session hooks)",
                 );
               }
-              state.escalate("mutation", "signJwt");
+              return state.escalate("mutation", "signJwt");
             }
             const token = await sign({ sub: session.user.id, sid: session.session.id });
             c.setHeader("cache-control", "no-store");
@@ -309,19 +348,19 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       hooks: {
         after: [
           {
-            matcher: (c) => useArgon && !!c.path && REHASH_PATHS.has(c.path),
+            matcher: (c) => useArgon && !hasCustomVerify && !!c.path && REHASH_PATHS.has(c.path),
             handler: createAuthMiddleware(async (c) => {
+              // Only touch the DB when verifyPassword actually saw a legacy
+              // non-Argon2id hash; avoids a wasted `findAccounts` round-trip
+              // on every normal Argon2id sign-in.
+              if (!getActive().state.rehashNeeded) return;
               const userId = c.context.newSession?.user.id;
               const password = (c.body as { password?: unknown } | undefined)?.password;
               if (!userId || typeof password !== "string") return;
-              const accounts = await c.context.internalAdapter.findAccounts(userId);
-              const credential = accounts.find((a) => a.providerId === "credential");
-              if (credential?.password && needsRehash(credential.password)) {
-                await c.context.internalAdapter.updatePassword(
-                  userId,
-                  await hashPassword(password),
-                );
-              }
+              await c.context.internalAdapter.updatePassword(
+                userId,
+                await hashPassword(password),
+              );
             }),
           },
         ],
@@ -329,32 +368,39 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     } satisfies BetterAuthPlugin;
   }
 
-  function build(
-    mode: Mode,
-    caller: StoreCaller,
-    sign?: Signer,
-    extra: BetterAuthPlugin[] = [],
-    granted: string[] = [],
-    triggers?: TriggerSink,
-  ) {
-    const state = new RequestState(mode);
-    const user = config.options();
-    const plugins = [...(user.plugins ?? []), ...extra, ironlatchPlugin(state, sign)];
+  function buildPooled(mode: Mode, extra: BetterAuthPlugin[] = []): PooledAuth {
+    const slot: { active: ActiveRun | null } = { active: null };
+    const getActive = () => {
+      if (!slot.active) throw new Error("ironlatch: no active request");
+      return slot.active;
+    };
+    const user = getUserOptions();
+    const hasCustomVerify = typeof user.emailAndPassword?.password?.verify === "function";
+    const plugins = [...(user.plugins ?? []), ...extra, ironlatchPlugin(getActive, hasCustomVerify)];
     if (config.leakedPasswordCheck !== false) plugins.push(haveIBeenPwned() as any);
     const options: BetterAuthOptions = {
       ...user,
       baseURL: user.baseURL ?? process.env.CONVEX_SITE_URL,
-      database: ironlatchAdapter(caller, state, triggers),
+      database: createPooledAdapter(mode, getActive),
       emailAndPassword: user.emailAndPassword && {
         ...user.emailAndPassword,
         password: useArgon
-          ? { hash: hashPassword, verify: verifyPassword, ...user.emailAndPassword.password }
+          ? {
+              hash: hashPassword,
+              verify: async (input) => {
+                const ok = await verifyPassword(input);
+                if (ok && needsRehash(input.hash)) getActive().state.rehashNeeded = true;
+                return ok;
+              },
+              ...user.emailAndPassword.password,
+            }
           : user.emailAndPassword.password,
       },
       rateLimit: {
         ...user.rateLimit,
         customStorage: user.rateLimit?.customStorage ?? {
           consume: async (key, rule) => {
+            const { caller, state, granted } = getActive();
             const hit = { key, window: rule.window, max: rule.max };
             // Reads cannot change state, so queries skip the counter. A hit the
             // HTTP route already counted under this exact rule is not counted
@@ -376,13 +422,26 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
         cookieCache: { enabled: true, maxAge: 300, ...user.session?.cookieCache },
       },
       telemetry: { enabled: false, ...user.telemetry },
-      logger: { ...user.logger, log: escalationLog(state, user.logger) },
+      logger: {
+        ...user.logger,
+        log: (level, message, ...args) => {
+          if (slot.active) {
+            escalationLog(slot.active.state, user.logger)(level, message, ...args);
+          } else if (user.logger?.log) {
+            user.logger.log(level, message, ...args);
+          } else if (!user.logger?.disabled) {
+            const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+            out("[Better Auth]", message, ...args);
+          }
+        },
+      },
       advanced: {
         ...user.advanced,
         // A Convex function ends when its handler returns, so background work
         // must finish inside it: collect it and await it in run().
         backgroundTasks: {
           handler: (promise) => {
+            const state = getActive().state;
             // Handle the rejection now, so no task is ever left unhandled
             // while the drain is still awaiting an earlier one.
             state.background.push(promise.then(undefined, (error) => state.noteRuntimeError(error)));
@@ -392,7 +451,28 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       },
       plugins,
     };
-    return { auth: betterAuth(options), state };
+    return { auth: betterAuth(options), slot };
+  }
+
+  // Pool only `query` and `mutation` (which never overlap within a Convex
+  // isolate and have deterministic teardown). Actions and Node actions build a
+  // fresh instance per request so stray unawaited promises can never attach to
+  // another request, and multiple `nodeFunctions` plugin sets stay isolated.
+  // If a pooled instance's `$context` init rejects, evict it so one failure
+  // never poisons the isolate.
+  const pool = new Map<Mode, PooledAuth>();
+  function acquire(mode: Mode, extraPlugins?: () => BetterAuthPlugin[]): PooledAuth {
+    if (isAction(mode)) return buildPooled(mode, extraPlugins?.() ?? []);
+    const cached = pool.get(mode);
+    if (cached && cached.slot.active === null) return cached;
+    const fresh = buildPooled(mode, extraPlugins?.() ?? []);
+    if (!cached) {
+      pool.set(mode, fresh);
+      void (fresh.auth.$context as Promise<unknown>).catch(() => {
+        if (pool.get(mode) === fresh) pool.delete(mode);
+      });
+    }
+    return fresh;
   }
 
   /** Runs one Better Auth request inside the current Convex function. */
@@ -400,7 +480,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     mode: Mode,
     ctx: AnyCtx,
     req: SerializedRequest,
-    extra?: BetterAuthPlugin[],
+    extraPlugins?: () => BetterAuthPlugin[],
   ): Promise<SerializedResponse> {
     const sign: Signer | undefined =
       mode === "mutation"
@@ -410,14 +490,16 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
               expiresInSeconds: ttl,
             })
         : undefined;
-    const { auth, state } = build(
-      mode,
-      callerFor(ctx),
+    const state = new RequestState(mode);
+    const active: ActiveRun = {
+      caller: callerFor(ctx),
+      state,
       sign,
-      extra,
-      req.granted,
-      triggerSink(mode, ctx, req.trigger),
-    );
+      granted: req.granted ?? [],
+      triggers: triggerSink(mode, ctx, req.trigger),
+    };
+    const pooled = acquire(mode, extraPlugins);
+    pooled.slot.active = active;
 
     // Queries and mutations cannot fetch. Catch the attempt so the request is
     // retried as an action instead of failing inside Better Auth.
@@ -437,16 +519,21 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     }
     let res: Response;
     try {
-      res = await auth.handler(toRequest(req));
+      res = await pooled.auth.handler(toRequest(req));
     } catch (error) {
       state.noteRuntimeError(error);
       if (!(error instanceof Escalation) && !state.escalateTo) throw error;
       res = new Response(null, { status: 500 });
     } finally {
-      // Drain background tasks on every path, while the guards are in place.
-      // Indexing (not a snapshot) also awaits tasks queued during the drain.
-      for (let i = 0; i < state.background.length; i++) await state.background[i];
-      Object.assign(globalThis, real);
+      // Drain background tasks on every path, while the guards and active slot
+      // are still in place. Indexing (not a snapshot) also awaits tasks queued
+      // during the drain.
+      try {
+        for (let i = 0; i < state.background.length; i++) await state.background[i];
+      } finally {
+        pooled.slot.active = null;
+        Object.assign(globalThis, real);
+      }
     }
 
     if (state.rateLimitHit) {
@@ -466,10 +553,6 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     return out;
   }
 
-  const sessionModel = () => config.options().session?.modelName ?? "session";
-  const sessionField = (field: "userId" | "expiresAt") =>
-    (config.options().session?.fields as Record<string, string> | undefined)?.[field] ?? field;
-
   /**
    * The signed-in user for a Convex query, mutation or action, or null.
    * In "live" mode the session row is read reactively: revoking the session
@@ -487,13 +570,14 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
     if (config.sessionCheck === "token") {
       return { userId: identity.subject, sessionId };
     }
+    const meta = getSessionMeta();
     const session = await ctx.runQuery(component.store.findOne, {
-      model: sessionModel(),
+      model: meta.model,
       where: [{ field: "id", operator: "eq", value: sessionId }],
     });
     if (!session) return null;
-    if (session[sessionField("userId")] !== identity.subject) return null;
-    const expires = Date.parse(session[sessionField("expiresAt")]);
+    if (session[meta.userId] !== identity.subject) return null;
+    const expires = Date.parse(session[meta.expiresAt]);
     if (!(expires > Date.now())) return null;
     return { userId: identity.subject, sessionId };
   }
@@ -559,7 +643,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       return {
         ironlatchNode: internalActionGeneric({
           args: requestValidator,
-          handler: (ctx, req) => run("node", ctx, req, extra.plugins()),
+          handler: (ctx, req) => run("node", ctx, req, extra.plugins),
         }),
       };
     },
@@ -597,6 +681,146 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
         learned.delete(key);
         learned.set(key, { mode, until: now + LEARN_MS });
       };
+      // Fast zero-DB GET /get-session runner (serves cookie-cache hits and
+      // signed-out reads directly in the httpAction, skipping the ctx.runQuery
+      // hop). Any DB touch sets `fastTouchedDb` and falls through to
+      // ironlatchQuery cleanly; concurrent calls fall through when busy.
+      let fastAuth: { handler: (req: Request) => Promise<Response>; $context: Promise<unknown> } | null = null;
+      let fastBusy = false;
+      let fastTouchedDb = false;
+      let fastBg: Promise<unknown>[] = [];
+      const tryFastGetSession = async (req: SerializedRequest): Promise<Response | null> => {
+        const user = getUserOptions();
+        if (user.session?.cookieCache?.enabled === false || fastBusy) return null;
+        // Better Auth's jwt plugin reads the JWKS table on every signed-in
+        // /get-session to attach set-auth-jwt, so skip the zero-DB attempt
+        // when cookies are present and jwt() is installed.
+        if (
+          (user.plugins ?? []).some((p) => p.id === "jwt") &&
+          req.headers.some(([k]) => k!.toLowerCase() === "cookie")
+        ) {
+          return null;
+        }
+        if (!fastAuth) {
+          const fastOptions: BetterAuthOptions = {
+            ...user,
+            baseURL: user.baseURL ?? process.env.CONVEX_SITE_URL,
+            database: createSentinelAdapter(() => {
+              fastTouchedDb = true;
+            }, FAST_NEEDS_DB),
+            rateLimit: { ...user.rateLimit, enabled: false },
+            session: {
+              ...user.session,
+              cookieCache: { enabled: true, maxAge: 300, ...user.session?.cookieCache },
+            },
+            telemetry: { enabled: false, ...user.telemetry },
+            logger: { ...user.logger, disabled: true },
+            advanced: {
+              ...user.advanced,
+              backgroundTasks: {
+                handler: (p) => {
+                  fastBg.push(p.then(undefined, () => { fastTouchedDb = true; }));
+                },
+              },
+            },
+          };
+          const created = betterAuth(fastOptions);
+          fastAuth = created;
+          void (created.$context as Promise<unknown>).catch(() => {
+            if (fastAuth === created) fastAuth = null;
+          });
+        }
+        const auth = fastAuth;
+        fastBusy = true;
+        fastTouchedDb = false;
+        fastBg = [];
+        try {
+          const res = await auth.handler(toRequest(req));
+          for (let i = 0; i < fastBg.length; i++) await fastBg[i];
+          if (fastTouchedDb || res.status !== 200) return null;
+          return res;
+        } catch {
+          return null;
+        } finally {
+          fastBg = [];
+          fastBusy = false;
+        }
+      };
+
+      // Pre-computes Better Auth's exact rate-limit `{ key, window, max }` in
+      // ~0.05 ms inside the httpAction so writes count once and run
+      // ironlatchMutation once, eliminating the thrown Attempt-0 mutation.
+      let probeAuth: { handler: (req: Request) => Promise<Response>; $context: Promise<unknown> } | null = null;
+      let probeBusy = false;
+      let probedHit: Hit | null = null;
+      const probeRateLimit = async (req: SerializedRequest, path: string): Promise<Hit | null> => {
+        const user = getUserOptions();
+        if (user.rateLimit?.customStorage || user.rateLimit?.enabled === false || probeBusy) {
+          return null;
+        }
+        // Disabled paths return 404 before rate limiting in Better Auth.
+        if (user.disabledPaths?.includes(path)) return null;
+        // Skip pre-probe if customRules uses dynamic functions so we never
+        // evaluate user customRule callbacks twice for one request.
+        if (
+          user.rateLimit?.customRules &&
+          Object.values(user.rateLimit.customRules).some((r) => typeof r === "function")
+        ) {
+          return null;
+        }
+        if (!probeAuth) {
+          const stopEarly: BetterAuthPlugin = {
+            id: "ironlatch-rate-probe",
+            onRequest: async () => {
+              throw PROBE_DONE;
+            },
+          };
+          // `onRequestRateLimit` only reads `plugin.rateLimit` (before
+          // `stopEarly.onRequest` exits), so strip plugin endpoints/hooks/schemas
+          // to avoid compiling 100+ plugin routes on every probe.
+          const ratePlugins: BetterAuthPlugin[] = [stopEarly];
+          for (const p of user.plugins ?? []) {
+            if (p.rateLimit) ratePlugins.push({ id: p.id, rateLimit: p.rateLimit });
+          }
+          const probeOptions: BetterAuthOptions = {
+            secret: user.secret,
+            baseURL: user.baseURL ?? process.env.CONVEX_SITE_URL,
+            basePath: user.basePath,
+            disabledPaths: user.disabledPaths,
+            advanced: user.advanced,
+            database: createSentinelAdapter(() => {}, PROBE_DONE),
+            rateLimit: {
+              ...user.rateLimit,
+              customStorage: {
+                consume: async (key, rule) => {
+                  probedHit = { key, window: rule.window, max: rule.max };
+                  throw PROBE_DONE;
+                },
+              },
+            },
+            telemetry: { enabled: false },
+            logger: { disabled: true },
+            plugins: ratePlugins,
+          };
+          const created = betterAuth(probeOptions);
+          probeAuth = created;
+          void (created.$context as Promise<unknown>).catch(() => {
+            if (probeAuth === created) probeAuth = null;
+          });
+        }
+        const auth = probeAuth;
+        probeBusy = true;
+        probedHit = null;
+        try {
+          await auth.handler(toRequest(req));
+        } catch {
+          // PROBE_DONE (expected) or any probe error -> fall through cleanly.
+        } finally {
+          probeBusy = false;
+        }
+        return probedHit;
+      };
+
       const corsHeaders = async (request: Request) => {
         const headers = new Headers();
         if (opts.cors === false) return headers;
@@ -606,7 +830,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
         const origin = request.headers.get("origin");
         if (
           origin &&
-          (await isOriginTrusted(origin, config.options(), request, process.env.CONVEX_SITE_URL))
+          (await isOriginTrusted(origin, getUserOptions(), request, process.env.CONVEX_SITE_URL))
         ) {
           headers.set("access-control-allow-origin", origin);
           headers.set("access-control-allow-credentials", "true");
@@ -617,7 +841,19 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       const handler = httpActionGeneric(async (ctx, request) => {
         const req = await serializeRequest(request);
         applyTrustedProxy(req, process.env.IRONLATCH_PROXY_SECRET);
-        const path = new URL(request.url).pathname.slice(basePath.length) || "/";
+        const parsedUrl = new URL(request.url);
+        const path = parsedUrl.pathname.slice(basePath.length) || "/";
+
+        // Fast zero-DB path for cookie-cached or signed-out GET /get-session.
+        if (
+          request.method === "GET" &&
+          path === "/get-session" &&
+          !parsedUrl.searchParams.has("disableCookieCache")
+        ) {
+          const fast = await tryFastGetSession(req);
+          if (fast) return toResponse(await serializeResponse(fast), await corsHeaders(request));
+        }
+
         const key = `${request.method} ${path}`;
         const memo = learned.get(key);
         const now = Date.now();
@@ -626,6 +862,32 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
           (memo && memo.until > now ? memo.mode : undefined) ??
           ROUTE_HINTS[path] ??
           (request.method === "GET" ? "query" : "mutation");
+
+        // Pre-count rate limits for V8 writes (`mutation` / `action`) so we
+        // reject 429s before starting any auth function and skip Attempt-0
+        // throws. Skip for learned `node` routes so Node-only plugin rate-limit
+        // rules cannot be double-counted.
+        if (mode === "mutation" || mode === "action") {
+          const hit = await probeRateLimit(req, path);
+          if (hit) {
+            const verdict = await countHit(
+              (h) => ctx.runMutation(component.store.rateLimit, h),
+              hit,
+            );
+            if (!verdict.allowed) {
+              const headers = await corsHeaders(request);
+              const retry = String(verdict.retryAfter ?? hit.window);
+              headers.set("content-type", "application/json");
+              headers.set("retry-after", retry);
+              headers.set("x-retry-after", retry);
+              return new Response(
+                JSON.stringify({ message: "Too many requests. Please try again later." }),
+                { status: 429, headers },
+              );
+            }
+            req.granted = [grantId(hit)];
+          }
+        }
         let triedNode = false;
         for (let attempt = 0; attempt < 6; attempt++) {
           try {

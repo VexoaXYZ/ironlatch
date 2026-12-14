@@ -180,7 +180,22 @@ A request that needs the network (OAuth callbacks, sending mail, the Stripe SDK,
 
 ## Storage
 
-All models share one table. A model's indexed, unique and referenced fields are copied into indexed slot fields (`s0` to `s7`). The assignments are recorded per model and never move, and a new assignment backfills existing rows. Plugins and `additionalFields` therefore get real indexes with no schema change. Fields beyond eight per model are matched by scanning that model's rows.
+All models share one table. A model's indexed, unique and referenced fields are copied into indexed slot fields (`s0` to `s7`). The assignments are recorded per model and never move, and a new assignment backfills existing rows (inline for small tables, or across scheduled batches on large ones while keeping reads consistent). Plugins and `additionalFields` therefore get real indexes with no schema change. Fields beyond eight per model are matched by scanning that model's rows.
+
+To keep the rate-limit table bounded in production, call `ironlatch.pruneRateLimits(ctx)` from a periodic Convex cron (deletes expired buckets in batches of 500 by default).
+
+## Testing with convex-test
+
+Register the component in your app's `convex-test` suite with `ironlatch/test`:
+
+```ts
+import { convexTest } from "convex-test";
+import ironlatchTest from "ironlatch/test";
+import schema from "./convex/schema";
+
+const t = convexTest(schema, import.meta.glob("./convex/**/*.ts"));
+ironlatchTest.register(t);
+```
 
 ## Tested end to end
 

@@ -79,7 +79,18 @@ export async function serializeResponse(res: Response): Promise<SerializedRespon
 export function toResponse(res: SerializedResponse, extra?: Headers): Response {
   const headers = new Headers();
   for (const [k, val] of res.headers) headers.append(k!, val!);
-  extra?.forEach((val, k) => headers.set(k, val));
+  extra?.forEach((val, k) => {
+    if (k.toLowerCase() === "vary") {
+      const existing = headers.get("vary");
+      if (existing) {
+        const seen = new Set(existing.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+        const added = val.split(",").map((s) => s.trim()).filter((s) => s && !seen.has(s.toLowerCase()));
+        if (added.length > 0) headers.set("vary", `${existing}, ${added.join(", ")}`);
+        return;
+      }
+    }
+    headers.set(k, val);
+  });
   const empty = res.status === 204 || res.status === 304 || (res.status >= 300 && res.status < 400 && res.body === "");
   return new Response(empty ? null : res.body, { status: res.status, headers });
 }

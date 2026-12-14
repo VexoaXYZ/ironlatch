@@ -5,7 +5,7 @@ import {
   type AdapterFactoryCustomizeAdapterCreator,
   type DBAdapter,
 } from "better-auth/adapters";
-import { isAction, type RequestState } from "./state";
+import { isAction, type RequestState } from "./state.js";
 
 /** The component functions the adapter calls. */
 export type StoreFunction =

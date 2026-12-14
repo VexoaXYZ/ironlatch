@@ -129,8 +129,88 @@ async function countHit(run: (h: Hit) => Promise<Verdict>, hit: Hit): Promise<Ve
 const ROUTE_HINTS: Record<string, Mode> = { "/convex/token": "mutation" };
 // Learned per isolate: the mode a route last needed. Entries expire so a
 // one-off escalation (such as creating a signing key once) does not pin a
-// route to a slower mode for good.
+// route to a slower mode for good, and the map is capped so random paths
+// cannot grow isolate memory without bound.
 const LEARN_MS = 5 * 60 * 1000;
+const LEARN_MAX = 256;
+
+const REHASH_PATHS = new Set(["/sign-in/email", "/sign-in/username", "/sign-in/phone-number"]);
+
+function isLoopbackHost(host: string) {
+  let name = host.toLowerCase();
+  if (name.startsWith("[")) {
+    name = name.replace(/^\[|\](:\d+)?$/g, "");
+  } else if (name.indexOf(":") === name.lastIndexOf(":")) {
+    name = name.replace(/:\d+$/, "");
+  }
+  return (
+    name === "localhost" ||
+    name === "::1" ||
+    name.endsWith(".localhost") ||
+    /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(name)
+  );
+}
+
+function normalizeOrigin(value: string) {
+  return value.replace(/\/+$/, "");
+}
+
+/** Matches an Origin header against Better Auth's `trustedOrigins` and `baseURL` (static or dynamic). */
+export async function isOriginTrusted(
+  origin: string,
+  options: Pick<BetterAuthOptions, "trustedOrigins" | "baseURL">,
+  request: Request,
+  fallbackBaseUrl?: string,
+): Promise<boolean> {
+  let host: string;
+  try {
+    host = new URL(origin).host;
+  } catch {
+    return false; // "null" or malformed Origin
+  }
+  const configured =
+    typeof options.trustedOrigins === "function"
+      ? await options.trustedOrigins(request)
+      : (options.trustedOrigins ?? []);
+  const list = configured.filter((x): x is string => typeof x === "string" && x.length > 0);
+  const envOrigins = process.env.BETTER_AUTH_TRUSTED_ORIGINS;
+  if (envOrigins) {
+    for (const entry of envOrigins.split(",")) {
+      const trimmed = entry.trim();
+      if (trimmed) list.push(trimmed);
+    }
+  }
+  const base = options.baseURL ?? fallbackBaseUrl;
+  if (typeof base === "string") {
+    try {
+      list.push(new URL(base).origin);
+    } catch {}
+  } else if (base && typeof base === "object" && Array.isArray(base.allowedHosts)) {
+    const proto = base.protocol;
+    for (const h of base.allowedHosts) {
+      if (h.includes("://")) {
+        list.push(h);
+      } else {
+        if (!proto || proto === "https" || proto === "auto") list.push(`https://${h}`);
+        if (proto === "http" || proto === "auto" || isLoopbackHost(h)) list.push(`http://${h}`);
+      }
+    }
+    if (base.fallback) {
+      try {
+        list.push(new URL(base.fallback).origin);
+      } catch {}
+    }
+  }
+  const target = normalizeOrigin(origin);
+  return list.some((raw) => {
+    const pattern = normalizeOrigin(raw);
+    if (!pattern.includes("*")) return pattern === target;
+    const re = new RegExp(
+      `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`,
+    );
+    return re.test(pattern.includes("://") ? target : host);
+  });
+}
 
 /**
  * Actions write and trigger in separate transactions, so two requests can
@@ -162,7 +242,8 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
   component: ComponentApi,
   config: IronlatchConfig<DM>,
 ) {
-  const ttl = Math.min(config.tokenTtlSeconds ?? 900, 3600);
+  const rawTtl = config.tokenTtlSeconds ?? 900;
+  const ttl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(3600, Math.floor(rawTtl))) : 900;
   const audience = config.audience ?? "ironlatch";
   const useArgon = config.argon2 !== false;
 
@@ -211,8 +292,16 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
             // Never mint from the cookie cache: a revoked session must not get a token.
             const session = await getSessionFromCtx(c, { disableCookieCache: true });
             if (!session) throw new APIError("UNAUTHORIZED");
-            if (!sign) state.escalate("mutation", "signJwt");
+            if (!sign) {
+              if (isAction(state.mode)) {
+                throw new Error(
+                  "ironlatch: /convex/token requires mutation mode to sign JWTs (avoid network calls in session hooks)",
+                );
+              }
+              state.escalate("mutation", "signJwt");
+            }
             const token = await sign({ sub: session.user.id, sid: session.session.id });
+            c.setHeader("cache-control", "no-store");
             return c.json({ token, expiresInSeconds: ttl });
           },
         ),
@@ -220,7 +309,7 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       hooks: {
         after: [
           {
-            matcher: (c) => useArgon && c.path === "/sign-in/email",
+            matcher: (c) => useArgon && !!c.path && REHASH_PATHS.has(c.path),
             handler: createAuthMiddleware(async (c) => {
               const userId = c.context.newSession?.user.id;
               const password = (c.body as { password?: unknown } | undefined)?.password;
@@ -389,6 +478,10 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
   async function getSession(ctx: { auth: Auth; runQuery: AnyCtx["runQuery"] }) {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity || identity.issuer !== process.env.CONVEX_CLOUD_URL) return null;
+    const aud = identity.aud;
+    if (aud !== undefined && !(aud === audience || (Array.isArray(aud) && aud.includes(audience)))) {
+      return null;
+    }
     const sessionId = identity.sid;
     if (typeof sessionId !== "string") return null;
     if (config.sessionCheck === "token") {
@@ -412,6 +505,14 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
       const session = await getSession(ctx);
       if (!session) throw new ConvexError({ code: "UNAUTHENTICATED" });
       return session;
+    },
+
+    /** Deletes expired rate-limit rows in bounded batches (e.g. from a cron). */
+    pruneRateLimits(
+      ctx: { runMutation: GenericMutationCtx<GenericDataModel>["runMutation"] },
+      opts: { olderThanMs?: number; limit?: number } = {},
+    ) {
+      return ctx.runMutation(component.store.pruneRateLimits, opts);
     },
 
     /** Export these from a Convex module (for example `convex/auth.ts`). */
@@ -478,41 +579,37 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
         node?: FunctionReference<"action", "internal">;
       } = {},
     ) {
-      const basePath = opts.basePath ?? "/api/auth";
+      const basePath = (opts.basePath ?? "/api/auth").replace(/\/+$/, "");
       // Per mount, so another router (or one without a Node action) never
       // reuses a mode learned here.
       const learned = new Map<string, { mode: Mode; until: number }>();
-      // Same sources as Better Auth: a list or a per-request function, with "*" wildcards.
-      const isTrusted = async (origin: string, request: Request) => {
-        const o = config.options();
-        const configured =
-          typeof o.trustedOrigins === "function"
-            ? await o.trustedOrigins(request)
-            : (o.trustedOrigins ?? []);
-        const list = configured.filter((x): x is string => typeof x === "string");
-        const base = o.baseURL ?? process.env.CONVEX_SITE_URL;
-        if (typeof base === "string") list.push(new URL(base).origin);
-        let host: string;
-        try {
-          host = new URL(origin).host;
-        } catch {
-          return false; // "null" or malformed Origin
+      const remember = (key: string, mode: Mode) => {
+        const now = Date.now();
+        if (learned.size >= LEARN_MAX && !learned.has(key)) {
+          for (const [k, v] of learned) {
+            if (v.until <= now) learned.delete(k);
+          }
+          if (learned.size >= LEARN_MAX) {
+            const oldest = learned.keys().next().value;
+            if (oldest !== undefined) learned.delete(oldest);
+          }
         }
-        return list.some((pattern) => {
-          if (!pattern.includes("*")) return pattern === origin;
-          const re = new RegExp(
-            `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`,
-          );
-          return re.test(pattern.includes("://") ? origin : host);
-        });
+        learned.delete(key);
+        learned.set(key, { mode, until: now + LEARN_MS });
       };
       const corsHeaders = async (request: Request) => {
         const headers = new Headers();
+        if (opts.cors === false) return headers;
+        // Always vary on Origin when CORS is enabled so caches do not mix
+        // trusted and untrusted responses.
+        headers.set("vary", "Origin");
         const origin = request.headers.get("origin");
-        if (opts.cors !== false && origin && (await isTrusted(origin, request))) {
+        if (
+          origin &&
+          (await isOriginTrusted(origin, config.options(), request, process.env.CONVEX_SITE_URL))
+        ) {
           headers.set("access-control-allow-origin", origin);
           headers.set("access-control-allow-credentials", "true");
-          headers.set("vary", "origin");
         }
         return headers;
       };
@@ -523,10 +620,13 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
         const path = new URL(request.url).pathname.slice(basePath.length) || "/";
         const key = `${request.method} ${path}`;
         const memo = learned.get(key);
+        const now = Date.now();
+        if (memo && memo.until <= now) learned.delete(key);
         let mode: Mode =
-          (memo && memo.until > Date.now() ? memo.mode : undefined) ??
+          (memo && memo.until > now ? memo.mode : undefined) ??
           ROUTE_HINTS[path] ??
           (request.method === "GET" ? "query" : "mutation");
+        let triedNode = false;
         for (let attempt = 0; attempt < 6; attempt++) {
           try {
             // Actions have no ctx.db, so they run triggers through this mutation.
@@ -549,15 +649,22 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
             // a JSON body and are returned as they are.
             if (res.status === 404 && res.body === "" && opts.node && mode !== "node") {
               mode = "node";
-              learned.set(key, { mode, until: Date.now() + LEARN_MS });
+              triedNode = true;
               continue;
+            }
+            if (triedNode && !(res.status === 404 && res.body === "")) {
+              remember(key, "node");
             }
             return toResponse(res, await corsHeaders(request));
           } catch (error) {
             const data = (error instanceof ConvexError ? error.data : null) as ErrorData | null;
             if (data?.ironlatch === "escalate") {
               mode = higher(mode, data.to);
-              learned.set(key, { mode, until: Date.now() + LEARN_MS });
+              // Never pin a mutation-only route (like /convex/token) to an
+              // action after a one-off escalation.
+              if (!(ROUTE_HINTS[path] === "mutation" && isAction(mode))) {
+                remember(key, mode);
+              }
               continue;
             }
             if (data?.ironlatch === "ratelimit") {
@@ -569,8 +676,10 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
               );
               if (!verdict.allowed) {
                 const headers = await corsHeaders(request);
+                const retry = String(verdict.retryAfter ?? data.hit.window);
                 headers.set("content-type", "application/json");
-                headers.set("x-retry-after", String(verdict.retryAfter ?? data.hit.window));
+                headers.set("retry-after", retry);
+                headers.set("x-retry-after", retry);
                 return new Response(
                   JSON.stringify({ message: "Too many requests. Please try again later." }),
                   { status: 429, headers },
@@ -590,13 +699,16 @@ export function createIronlatch<DM extends GenericDataModel = GenericDataModel>(
 
       const preflight = httpActionGeneric(async (_ctx, request) => {
         const headers = await corsHeaders(request);
-        if (!headers.has("access-control-allow-origin")) return new Response(null, { status: 403 });
+        if (!headers.has("access-control-allow-origin")) {
+          return new Response(null, { status: 403, headers });
+        }
         headers.set("access-control-allow-methods", [...METHODS, "OPTIONS"].join(", "));
         headers.set(
           "access-control-allow-headers",
           request.headers.get("access-control-request-headers") ?? "content-type",
         );
         headers.set("access-control-max-age", "86400");
+        headers.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
         return new Response(null, { status: 204, headers });
       });
 

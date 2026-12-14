@@ -31,10 +31,37 @@ export type ProxyOptions = {
    * header here instead (for example `cf-connecting-ip` behind Cloudflare).
    */
   clientIp?: (request: { headers: HeadersLike }) => string | null;
+  /**
+   * Trust `x-forwarded-host` and `x-forwarded-proto` from a reverse proxy in
+   * front of this app when naming the app's public origin to Convex. Off by
+   * default (uses `request.url` / `host`) because proxies such as nginx pass
+   * client-supplied `x-forwarded-host` headers through untouched unless
+   * explicitly overwritten. Only enable when your proxy guarantees those
+   * headers cannot come from visitors.
+   */
+  trustForwardedHost?: boolean;
 };
 
 const env = (name: string) =>
   (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env?.[name];
+
+function lastHeader(headers: HeadersLike, name: string): string | null {
+  return headers.get(name)?.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? null;
+}
+
+function forwardedOrigin(headers: HeadersLike, url: URL | undefined, trustForwarded: boolean) {
+  const host =
+    (trustForwarded ? lastHeader(headers, "x-forwarded-host") : null) ||
+    url?.host ||
+    headers.get("host")?.trim() ||
+    null;
+  const rawProto = trustForwarded ? lastHeader(headers, "x-forwarded-proto")?.toLowerCase() : null;
+  const proto =
+    rawProto === "http" || rawProto === "https"
+      ? rawProto
+      : url?.protocol.replace(":", "") || null;
+  return { host, proto };
+}
 
 function settings(opts: ProxyOptions) {
   const site =
@@ -43,16 +70,23 @@ function settings(opts: ProxyOptions) {
     env("NEXT_PUBLIC_CONVEX_SITE_URL") ??
     env("VITE_CONVEX_SITE_URL");
   if (!site) throw new Error("ironlatch: set convexSiteUrl or CONVEX_SITE_URL");
+  const normalized = site.replace(/\/+$/, "");
+  if (normalized.endsWith(".convex.cloud")) {
+    throw new Error(
+      `ironlatch: convexSiteUrl must be your Convex site URL (.convex.site), not ${normalized}`,
+    );
+  }
   return {
-    site: site.replace(/\/+$/, ""),
-    basePath: opts.basePath ?? "/api/auth",
+    site: normalized,
+    basePath: (opts.basePath ?? "/api/auth").replace(/\/+$/, ""),
     secret: opts.proxySecret ?? env("IRONLATCH_PROXY_SECRET"),
+    trustForwardedHost: opts.trustForwardedHost === true,
     clientIp:
       opts.clientIp ??
       // The last entry is the one the nearest proxy added; earlier ones can
       // come from the visitor.
       ((r: { headers: HeadersLike }) =>
-        r.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || r.headers.get("x-real-ip")),
+        lastHeader(r.headers, "x-forwarded-for") || r.headers.get("x-real-ip")?.trim() || null),
   };
 }
 
@@ -70,10 +104,10 @@ function forwardHeaders(from: Headers, s: ReturnType<typeof settings>, request: 
   if (s.secret) {
     // Convex replaces x-forwarded-*, so these carry the visitor's IP and this
     // app's host; the deployment trusts them only with the secret.
-    const url = new URL(request.url);
+    const { host, proto } = forwardedOrigin(request.headers, new URL(request.url), s.trustForwardedHost);
     headers.set("x-ironlatch-proxy", s.secret);
-    headers.set("x-ironlatch-forwarded-host", url.host);
-    headers.set("x-ironlatch-forwarded-proto", url.protocol.replace(":", ""));
+    if (host) headers.set("x-ironlatch-forwarded-host", host);
+    if (proto) headers.set("x-ironlatch-forwarded-proto", proto);
     const ip = s.clientIp(request);
     if (ip) headers.set("x-ironlatch-client-ip", ip);
   }
@@ -86,7 +120,11 @@ export function authProxy(opts: ProxyOptions = {}) {
     const s = settings(opts);
     const url = new URL(request.url);
     if (!url.pathname.startsWith(`${s.basePath}/`)) return new Response(null, { status: 404 });
-    const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+    let body: ArrayBuffer | undefined;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > 0) body = buf;
+    }
     const res = await fetch(`${s.site}${url.pathname}${url.search}`, {
       method: request.method,
       headers: forwardHeaders(request.headers, s, request),
@@ -109,7 +147,7 @@ export function authProxy(opts: ProxyOptions = {}) {
  * `IronlatchProvider` as `initialToken`.
  */
 export async function getToken(
-  request: { headers: HeadersLike },
+  request: { headers: HeadersLike; url?: string },
   opts: ProxyOptions = {},
 ): Promise<string | null> {
   const cookie = request.headers.get("cookie");
@@ -117,12 +155,20 @@ export async function getToken(
   const s = settings(opts);
   const headers = new Headers({ cookie });
   if (s.secret) {
+    const url = request.url ? new URL(request.url) : undefined;
+    const { host, proto } = forwardedOrigin(request.headers, url, s.trustForwardedHost);
     headers.set("x-ironlatch-proxy", s.secret);
+    if (host) headers.set("x-ironlatch-forwarded-host", host);
+    if (proto) headers.set("x-ironlatch-forwarded-proto", proto);
     const ip = s.clientIp(request);
     if (ip) headers.set("x-ironlatch-client-ip", ip);
   }
   const res = await fetch(`${s.site}${s.basePath}/convex/token`, { headers });
   if (!res.ok) return null;
-  const data = (await res.json()) as { token?: unknown };
-  return typeof data.token === "string" ? data.token : null;
+  try {
+    const data = (await res.json()) as { token?: unknown };
+    return typeof data.token === "string" ? data.token : null;
+  } catch {
+    return null;
+  }
 }

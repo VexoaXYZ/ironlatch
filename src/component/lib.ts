@@ -3,8 +3,8 @@ import type {
   GenericDatabaseReader,
   GenericDatabaseWriter,
 } from "convex/server";
-import type { DataModel, Doc, Id } from "./_generated/dataModel";
-import { SLOT_COUNT, SLOTS, type Slot } from "./schema";
+import type { DataModel, Doc, Id } from "./_generated/dataModel.js";
+import { SLOT_COUNT, SLOTS, type Slot } from "./schema.js";
 
 export type Where = {
   field: string;
@@ -49,13 +49,13 @@ function matchClause(data: Record<string, unknown>, w: Where): boolean {
     case "ne":
       return b === null ? a !== null && a !== undefined : a !== b;
     case "lt":
-      return a != null && a < b;
+      return a != null && b != null && a < b;
     case "lte":
-      return a != null && a <= b;
+      return a != null && b != null && a <= b;
     case "gt":
-      return a != null && a > b;
+      return a != null && b != null && a > b;
     case "gte":
-      return a != null && a >= b;
+      return a != null && b != null && a >= b;
     case "in":
       return Array.isArray(b) && b.includes(a);
     case "not_in":
@@ -87,7 +87,21 @@ export function matches(data: Record<string, unknown>, where: Where[] = []) {
 
 // ---------------------------------------------------------------- slots
 
+export const BACKFILL_BATCH = 500;
+/** If a scheduled backfill stops making progress for this long, restart it. */
+export const BACKFILL_STALE_MS = 5 * 60 * 1000;
+
+/** Ready slot assignments: safe to use for indexed reads. */
 export async function loadSlots(db: Reader, model: string): Promise<SlotMap> {
+  const rows = await db
+    .query("slotMap")
+    .withIndex("by_model", (q) => q.eq("model", model))
+    .collect();
+  return new Map(rows.filter((r) => r.ready !== false).map((r) => [r.field, SLOTS[r.slot]!]));
+}
+
+/** All slot assignments, including any still backfilling, for populating writes. */
+export async function loadAllSlots(db: Reader, model: string): Promise<SlotMap> {
   const rows = await db
     .query("slotMap")
     .withIndex("by_model", (q) => q.eq("model", model))
@@ -105,36 +119,96 @@ export function slotFields(map: SlotMap, data: Record<string, unknown>) {
   return out;
 }
 
+export type EnsureSlotsResult = {
+  /** All assigned slots (use for `slotFields` on writes). */
+  writeMap: SlotMap;
+  /** Only backfilled slots (use for indexed reads / `assertUnique`). */
+  readMap: SlotMap;
+  /** Present when existing rows need a scheduled keyset backfill (or stale restart). */
+  pending?: { afterRid: string | null; slotIds: Id<"slotMap">[] };
+};
+
 /**
  * Assigns slots to indexed fields that have none yet. Assignments are never
- * moved, and a new assignment backfills the model's existing rows in the same
- * transaction.
+ * moved. Uses keyset pagination over `by_rid` (never `.paginate()`, so
+ * multiple models can backfill in one transaction). When existing rows fit in
+ * one batch, they are backfilled inline; on large tables, new slots stay
+ * unread (`ready: false`) until a scheduled backfill finishes, and stalled
+ * backfills are automatically restarted.
  */
 export async function ensureSlots(
   db: Writer,
   model: string,
   fields: string[],
-): Promise<SlotMap> {
-  const map = await loadSlots(db, model);
-  const used = new Set(map.values());
-  const added: string[] = [];
+  batch = BACKFILL_BATCH,
+): Promise<EnsureSlotsResult> {
+  const now = Date.now();
+  const existing = await db
+    .query("slotMap")
+    .withIndex("by_model", (q) => q.eq("model", model))
+    .collect();
+  const writeMap: SlotMap = new Map(existing.map((r) => [r.field, SLOTS[r.slot]!]));
+  const readMap: SlotMap = new Map(
+    existing.filter((r) => r.ready !== false).map((r) => [r.field, SLOTS[r.slot]!]),
+  );
+  const used = new Set(writeMap.values());
+  const added: { field: string; slot: number }[] = [];
   for (const field of fields) {
-    if (field === "id" || map.has(field)) continue;
+    if (field === "id" || writeMap.has(field)) continue;
     const free = SLOTS.findIndex((s) => !used.has(s));
     if (free === -1 || free >= SLOT_COUNT) break;
-    await db.insert("slotMap", { model, field, slot: free });
-    map.set(field, SLOTS[free]!);
+    writeMap.set(field, SLOTS[free]!);
     used.add(SLOTS[free]!);
-    added.push(field);
+    added.push({ field, slot: free });
   }
-  if (added.length > 0) {
-    const rows = await db
-      .query("rows")
-      .withIndex("by_rid", (q) => q.eq("model", model))
-      .collect();
-    for (const row of rows) await db.patch(row._id, slotFields(map, row.data));
+
+  const stale = existing.filter(
+    (r) => r.ready === false && now - (r.backfillUpdatedAt ?? 0) >= BACKFILL_STALE_MS,
+  );
+  if (added.length === 0) {
+    if (stale.length === 0) return { writeMap, readMap };
+    const slotIds = stale.map((r) => r._id);
+    for (const id of slotIds) await db.patch(id, { backfillUpdatedAt: now });
+    return { writeMap, readMap, pending: { afterRid: null, slotIds } };
   }
-  return map;
+
+  const rows = await db
+    .query("rows")
+    .withIndex("by_rid", (q) => q.eq("model", model))
+    .take(batch + 1);
+  const hasMore = rows.length > batch;
+  const page = hasMore ? rows.slice(0, batch) : rows;
+  for (const row of page) await db.patch(row._id, slotFields(writeMap, row.data));
+
+  const ready = !hasMore;
+  const slotIds: Id<"slotMap">[] = [];
+  for (const item of added) {
+    const id = await db.insert("slotMap", {
+      model,
+      field: item.field,
+      slot: item.slot,
+      ready,
+      backfillUpdatedAt: ready ? undefined : now,
+    });
+    slotIds.push(id);
+    if (ready) readMap.set(item.field, SLOTS[item.slot]!);
+  }
+  if (stale.length > 0) {
+    for (const r of stale) {
+      if (ready) {
+        await db.patch(r._id, { ready: true, backfillUpdatedAt: undefined });
+        readMap.set(r.field, SLOTS[r.slot]!);
+      } else {
+        await db.patch(r._id, { backfillUpdatedAt: now });
+        slotIds.push(r._id);
+      }
+    }
+  }
+  return {
+    writeMap,
+    readMap,
+    pending: ready ? undefined : { afterRid: page.at(-1)?.rid ?? null, slotIds },
+  };
 }
 
 // ---------------------------------------------------------------- planner
@@ -195,13 +269,16 @@ export async function* candidates(
   }
 
   const slotIn = usable.find(
-    (w) => w.operator === "in" && slots.has(w.field) && Array.isArray(w.value),
+    (w) =>
+      w.operator === "in" &&
+      slots.has(w.field) &&
+      Array.isArray(w.value) &&
+      w.value.every((v) => v !== null && isSlotValue(v)),
   );
   if (slotIn) {
     const slot = slots.get(slotIn.field)!;
     const seen = new Set<Id<"rows">>();
-    for (const value of new Set(slotIn.value as unknown[])) {
-      if (value === null || !isSlotValue(value)) continue;
+    for (const value of new Set(slotIn.value as SlotValue[])) {
       for await (const row of db
         .query("rows")
         .withIndex(`by_${slot}`, (q) => q.eq("model", model).eq(slot, value))) {
@@ -240,8 +317,9 @@ export async function findRows(
   where: Where[] = [],
   opts: { limit?: number; offset?: number; map?: SlotMap } = {},
 ): Promise<Row[]> {
-  const out: Row[] = [];
   const stop = opts.limit === undefined ? Infinity : (opts.offset ?? 0) + opts.limit;
+  if (stop <= 0) return [];
+  const out: Row[] = [];
   for await (const row of candidates(db, model, where, opts.map)) {
     if (!matches(row.data, where)) continue;
     out.push(row);

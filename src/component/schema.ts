@@ -39,16 +39,21 @@ export default defineSchema({
     .index("by_s7", ["model", "s7"]),
 
   // Field to slot assignments. Append-only per model so existing index data
-  // never moves when a plugin adds fields.
+  // never moves when a plugin adds fields. `ready` is false only while a
+  // paginated backfill on a large table is still running (missing = true).
   slotMap: defineTable({
     model: v.string(),
     field: v.string(),
     slot: v.number(),
+    ready: v.optional(v.boolean()),
+    backfillUpdatedAt: v.optional(v.number()),
   }).index("by_model", ["model", "field"]),
 
   rateLimits: defineTable({
     key: v.string(),
     windowStart: v.number(),
     count: v.number(),
-  }).index("by_key", ["key"]),
+  })
+    .index("by_key", ["key"])
+    .index("by_windowStart", ["windowStart"]),
 });

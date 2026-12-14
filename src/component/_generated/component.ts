@@ -158,6 +158,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         any,
         Name
       >;
+      pruneRateLimits: FunctionReference<
+        "mutation",
+        "internal",
+        { limit?: number; olderThanMs?: number },
+        { deleted: number; hasMore: boolean },
+        Name
+      >;
       rateLimit: FunctionReference<
         "mutation",
         "internal",

@@ -12,6 +12,8 @@ export type ReactAuthClientLike = AuthClientLike & {
   useSession: () => { data: { session: { id: string } } | null | undefined; isPending: boolean };
 };
 
+const signedOutFetch = () => Promise.resolve(null);
+
 export function IronlatchProvider({
   client,
   authClient,
@@ -36,7 +38,6 @@ export function IronlatchProvider({
     () => createConvexTokens(authClient, { initialToken: seedRef.current }),
     [authClient],
   );
-  const seeded = !!seedRef.current;
 
   // ConvexProviderWithAuth needs this hook to keep its identity.
   const useAuth = useMemo(
@@ -47,25 +48,30 @@ export function IronlatchProvider({
         // out, so only the very first load counts as loading.
         const loaded = useRef(false);
         if (!isPending) loaded.current = true;
-        const firstLoad = isPending && !loaded.current;
+        const isLoaded = loaded.current;
+        const firstLoad = isPending && !isLoaded;
         const sessionId = data?.session?.id ?? null;
-        if (loaded.current) {
+        if (isLoaded) {
+          seedRef.current = null;
           tokens.dropSeed();
           if (sessionId === null) tokens.clear();
         }
-        // During the first load, a server-rendered token stands in for the session.
-        const assumeSignedIn = firstLoad && seeded;
-        const fetchAccessToken = useMemo(() => tokens.forSession(sessionId), [tokens, sessionId]);
+        // During the first load, a valid server-rendered token stands in for the session.
+        const seeded = firstLoad && tokens.hasSeed();
+        const fetchAccessToken = useMemo(
+          () => (isLoaded && sessionId === null ? signedOutFetch : tokens.forSession(sessionId)),
+          [tokens, sessionId, isLoaded],
+        );
         return useMemo(
           () => ({
             isLoading: firstLoad && !seeded,
-            isAuthenticated: sessionId !== null || assumeSignedIn,
+            isAuthenticated: sessionId !== null || seeded,
             fetchAccessToken,
           }),
-          [firstLoad, sessionId, assumeSignedIn, fetchAccessToken],
+          [firstLoad, sessionId, seeded, fetchAccessToken],
         );
       },
-    [authClient, tokens, seeded],
+    [authClient, tokens],
   );
 
   return (

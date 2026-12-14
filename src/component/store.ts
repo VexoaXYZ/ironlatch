@@ -1,15 +1,18 @@
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api.js";
+import { internalMutation, mutation, query, type MutationCtx } from "./_generated/server.js";
 import {
   assertUnique,
+  BACKFILL_BATCH,
   ensureSlots,
   findFirst,
   findRows,
+  loadAllSlots,
   loadSlots,
   slotFields,
   stripUndefined,
   type Where,
-} from "./lib";
+} from "./lib.js";
 
 const where = v.array(
   v.object({
@@ -30,19 +33,31 @@ const writeHints = {
   unique: v.array(v.array(v.string())),
 };
 
+async function prepareSlots(ctx: MutationCtx, model: string, indexed: string[]) {
+  const res = await ensureSlots(ctx.db, model, indexed);
+  if (res.pending) {
+    await ctx.scheduler.runAfter(0, internal.store.backfillSlots, {
+      model,
+      cursor: res.pending.cursor,
+      slotIds: res.pending.slotIds,
+    });
+  }
+  return res;
+}
+
 export const create = mutation({
   args: { model: v.string(), data: v.any(), ...writeHints },
   returns: v.any(),
   handler: async (ctx, a) => {
     const data = stripUndefined(a.data);
     if (typeof data.id !== "string") throw new Error("ironlatch: create needs a string id");
-    const map = await ensureSlots(ctx.db, a.model, a.indexed);
-    await assertUnique(ctx.db, a.model, data, [["id"], ...a.unique], map);
+    const { writeMap, readMap } = await prepareSlots(ctx, a.model, a.indexed);
+    await assertUnique(ctx.db, a.model, data, [["id"], ...a.unique], readMap);
     await ctx.db.insert("rows", {
       model: a.model,
       rid: data.id,
       data,
-      ...slotFields(map, data),
+      ...slotFields(writeMap, data),
     });
     return data;
   },
@@ -67,10 +82,11 @@ export const findMany = query({
   },
   returns: v.array(v.any()),
   handler: async (ctx, a) => {
-    const offset = a.offset ?? 0;
+    const offset = Math.max(0, a.offset ?? 0);
+    const limit = a.limit === undefined ? undefined : Math.max(0, a.limit);
     // Sorting needs every match before slicing; without it we stop early.
     const rows = await findRows(ctx.db, a.model, a.where as Where[], {
-      limit: a.sortBy ? undefined : a.limit,
+      limit: a.sortBy ? undefined : limit,
       offset,
     });
     let data = rows.map((r) => r.data as Record<string, any>);
@@ -86,7 +102,7 @@ export const findMany = query({
         return p < q ? -dir : dir;
       });
     }
-    data = data.slice(offset, a.limit === undefined ? undefined : offset + a.limit);
+    data = data.slice(offset, limit === undefined ? undefined : offset + limit);
     return data;
   },
 });
@@ -101,12 +117,14 @@ export const update = mutation({
   args: { model: v.string(), where, update: v.any(), audit, ...writeHints },
   returns: v.any(),
   handler: async (ctx, a) => {
-    const map = await ensureSlots(ctx.db, a.model, a.indexed);
-    const row = await findFirst(ctx.db, a.model, a.where as Where[], map);
+    const { writeMap, readMap } = await prepareSlots(ctx, a.model, a.indexed);
+    const row = await findFirst(ctx.db, a.model, a.where as Where[], readMap);
     if (!row) return null;
-    const data = stripUndefined({ ...row.data, ...a.update });
-    await assertUnique(ctx.db, a.model, data, a.unique, map, row._id);
-    await ctx.db.patch(row._id, { data, rid: String(data.id), ...slotFields(map, data) });
+    const data = stripUndefined({ ...row.data, ...stripUndefined(a.update ?? {}) });
+    if (typeof data.id !== "string") throw new Error("ironlatch: update needs a string id");
+    const unique = data.id !== row.rid ? [["id"], ...a.unique] : a.unique;
+    await assertUnique(ctx.db, a.model, data, unique, readMap, row._id);
+    await ctx.db.patch(row._id, { data, rid: data.id, ...slotFields(writeMap, data) });
     return a.audit ? { doc: data, prev: row.data } : data;
   },
 });
@@ -115,13 +133,16 @@ export const updateMany = mutation({
   args: { model: v.string(), where, update: v.any(), audit, ...writeHints },
   returns: v.any(),
   handler: async (ctx, a) => {
-    const map = await ensureSlots(ctx.db, a.model, a.indexed);
-    const rows = await findRows(ctx.db, a.model, a.where as Where[], { map });
+    const { writeMap, readMap } = await prepareSlots(ctx, a.model, a.indexed);
+    const rows = await findRows(ctx.db, a.model, a.where as Where[], { map: readMap });
+    const patch = stripUndefined(a.update ?? {});
     const changes: { doc: unknown; prev: unknown }[] = [];
     for (const row of rows) {
-      const data = stripUndefined({ ...row.data, ...a.update });
-      await assertUnique(ctx.db, a.model, data, a.unique, map, row._id);
-      await ctx.db.patch(row._id, { data, rid: String(data.id), ...slotFields(map, data) });
+      const data = stripUndefined({ ...row.data, ...patch });
+      if (typeof data.id !== "string") throw new Error("ironlatch: update needs a string id");
+      const unique = data.id !== row.rid ? [["id"], ...a.unique] : a.unique;
+      await assertUnique(ctx.db, a.model, data, unique, readMap, row._id);
+      await ctx.db.patch(row._id, { data, rid: data.id, ...slotFields(writeMap, data) });
       if (a.audit) changes.push({ doc: data, prev: row.data });
     }
     return a.audit ? { count: rows.length, changes } : rows.length;
@@ -172,16 +193,18 @@ export const incrementOne = mutation({
   },
   returns: v.any(),
   handler: async (ctx, a) => {
-    const map = await ensureSlots(ctx.db, a.model, a.indexed);
-    const row = await findFirst(ctx.db, a.model, a.where as Where[], map);
+    const { writeMap, readMap } = await prepareSlots(ctx, a.model, a.indexed);
+    const row = await findFirst(ctx.db, a.model, a.where as Where[], readMap);
     if (!row) return null;
-    const data: Record<string, any> = { ...row.data, ...(a.set ?? {}) };
+    const data: Record<string, any> = { ...row.data, ...stripUndefined(a.set ?? {}) };
     for (const [field, delta] of Object.entries(a.increment)) {
       data[field] = (typeof data[field] === "number" ? data[field] : 0) + delta;
     }
     const clean = stripUndefined(data);
-    await assertUnique(ctx.db, a.model, clean, a.unique, map, row._id);
-    await ctx.db.patch(row._id, { data: clean, ...slotFields(map, clean) });
+    if (typeof clean.id !== "string") throw new Error("ironlatch: update needs a string id");
+    const unique = clean.id !== row.rid ? [["id"], ...a.unique] : a.unique;
+    await assertUnique(ctx.db, a.model, clean, unique, readMap, row._id);
+    await ctx.db.patch(row._id, { data: clean, rid: clean.id, ...slotFields(writeMap, clean) });
     return a.audit ? { doc: clean, prev: row.data } : clean;
   },
 });
@@ -191,6 +214,9 @@ export const rateLimit = mutation({
   args: { key: v.string(), window: v.number(), max: v.number() },
   returns: v.object({ allowed: v.boolean(), retryAfter: v.union(v.number(), v.null()) }),
   handler: async (ctx, a) => {
+    if (a.max <= 0) {
+      return { allowed: false, retryAfter: Math.max(1, Math.ceil(a.window)) };
+    }
     const now = Date.now();
     const windowMs = a.window * 1000;
     const row = await ctx.db
@@ -213,7 +239,57 @@ export const rateLimit = mutation({
   },
 });
 
-/** Slot assignments, for the dashboard viewer and debugging. */
+/** Deletes old rate-limit buckets in bounded batches, for scheduled cleanup. */
+export const pruneRateLimits = mutation({
+  args: {
+    olderThanMs: v.optional(v.number()),
+    limit: v.optional(v.number()),
+  },
+  returns: v.object({ deleted: v.number(), hasMore: v.boolean() }),
+  handler: async (ctx, a) => {
+    const olderThanMs = Math.max(0, a.olderThanMs ?? 24 * 60 * 60 * 1000);
+    const limit = Math.max(1, Math.min(1000, a.limit ?? 500));
+    const cutoff = Date.now() - olderThanMs;
+    const rows = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_windowStart", (q) => q.lt("windowStart", cutoff))
+      .take(limit + 1);
+    const hasMore = rows.length > limit;
+    const batch = hasMore ? rows.slice(0, limit) : rows;
+    for (const row of batch) await ctx.db.delete(row._id);
+    return { deleted: batch.length, hasMore };
+  },
+});
+
+/** Paginated slot backfill scheduled when a large table gains an indexed field. */
+export const backfillSlots = internalMutation({
+  args: {
+    model: v.string(),
+    cursor: v.string(),
+    slotIds: v.array(v.id("slotMap")),
+  },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const writeMap = await loadAllSlots(ctx.db, a.model);
+    const page = await ctx.db
+      .query("rows")
+      .withIndex("by_rid", (q) => q.eq("model", a.model))
+      .paginate({ numItems: BACKFILL_BATCH, cursor: a.cursor });
+    for (const row of page.page) await ctx.db.patch(row._id, slotFields(writeMap, row.data));
+    if (page.isDone) {
+      for (const id of a.slotIds) await ctx.db.patch(id, { ready: true });
+    } else {
+      await ctx.scheduler.runAfter(0, internal.store.backfillSlots, {
+        model: a.model,
+        cursor: page.continueCursor,
+        slotIds: a.slotIds,
+      });
+    }
+    return null;
+  },
+});
+
+/** Ready slot assignments, for the dashboard viewer and debugging. */
 export const slots = query({
   args: { model: v.string() },
   returns: v.record(v.string(), v.string()),

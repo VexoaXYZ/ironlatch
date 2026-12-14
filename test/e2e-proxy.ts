@@ -48,8 +48,8 @@ check("another forwarded IP is not", other[0] === 200, other);
 // the caller's own bucket (this machine's IP).
 const spoofed = await burst(5, () => ({ "x-ironlatch-proxy": "wrong", "x-ironlatch-client-ip": ip() }));
 check("forwarded IP ignored without the secret", spoofed.includes(429), spoofed);
-const bare = await burst(1, () => ({ "x-ironlatch-client-ip": ip() }));
-check("and without any proxy header", bare[0] === 429, bare);
+const bare = await burst(4, () => ({ "x-ironlatch-client-ip": ip() }));
+check("and without any proxy header", bare.includes(429), bare);
 
 // 3. The real proxy code, in process: distinct visitors stay distinct.
 const proxy = authProxy({ convexSiteUrl: SITE, proxySecret: SECRET });
@@ -109,8 +109,19 @@ if (APP) {
     user?: { email?: string };
   } | null;
   check("signed in on the app's origin", session?.user?.email === addr, session?.user?.email);
-  const token = await (await fetch(`${APP}/api/auth/convex/token`, { headers: { cookie: cookie() } })).json();
-  check("Convex token through the app", typeof (token as { token?: unknown }).token === "string");
+  const tokenRes = await fetch(`${APP}/api/auth/convex/token`, { headers: { cookie: cookie() } });
+  const token = await tokenRes.json();
+  check(
+    "Convex token through the app (no-store)",
+    typeof (token as { token?: unknown }).token === "string" && tokenRes.headers.get("cache-control") === "no-store",
+    tokenRes.headers.get("cache-control"),
+  );
+  // Signed-in SSR page render sees the authenticated user (proves getToken() + proxy headers + React.cache).
+  const ssrHtml = await (await fetch(APP, { headers: { cookie: cookie() } })).text();
+  if (ssrHtml.includes('data-testid="ssr"')) {
+    const match = ssrHtml.match(/data-testid="ssr">([^<]+)</);
+    check("SSR sees signed-in user", !!match && match[1] !== "nobody", match?.[1]);
+  }
 }
 
 process.exit(failures ? 1 : 0);

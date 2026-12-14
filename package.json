@@ -8,6 +8,10 @@
     "type": "git",
     "url": "git+https://github.com/VexoaXYZ/ironlatch.git"
   },
+  "homepage": "https://github.com/VexoaXYZ/ironlatch#readme",
+  "bugs": {
+    "url": "https://github.com/VexoaXYZ/ironlatch/issues"
+  },
   "keywords": [
     "better-auth",
     "convex",
@@ -56,6 +60,12 @@
       "types": "./dist/component/convex.config.d.ts",
       "default": "./dist/component/convex.config.js"
     },
+    "./convex.config.js": {
+      "@convex-dev/component-source": "./src/component/convex.config.ts",
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./test": "./src/test.ts",
     "./package.json": "./package.json"
   },
   "peerDependencies": {

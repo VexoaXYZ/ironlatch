@@ -19,8 +19,12 @@ type Cached = { token: string; sid: string | null; exp: number };
 
 function decode(token: string): Cached | null {
   try {
-    const part = token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
-    const claims = JSON.parse(atob(part.padEnd(part.length + ((4 - (part.length % 4)) % 4), "=")));
+    const raw = token.split(".")[1];
+    if (!raw) return null;
+    const part = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(part.padEnd(part.length + ((4 - (part.length % 4)) % 4), "="));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const claims = JSON.parse(new TextDecoder().decode(bytes));
     return {
       token,
       sid: typeof claims.sid === "string" ? claims.sid : null,
@@ -88,6 +92,10 @@ export function createConvexTokens(authClient: AuthClientLike, opts: { initialTo
         // until this tab's session catches up.
         return result?.sid === sessionId ? result.token : null;
       };
+    },
+    /** True when the server-rendered seed token is present and not near expiry. */
+    hasSeed() {
+      return usable(seed);
     },
     /** Stop standing in with the server-rendered token: the session has loaded. */
     dropSeed() {

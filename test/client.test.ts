@@ -100,6 +100,26 @@ describe("createConvexTokens", () => {
     expect(auth.$fetch).toHaveBeenCalledTimes(1);
     expect(await createConvexTokens(fakeAuth([null])).forSession("s9")()).toBeNull();
   });
+
+  it("reports hasSeed accurately and decodes UTF-8 JWT claims", async () => {
+    const valid = createConvexTokens(fakeAuth([]), { initialToken: jwt("s1", 900) });
+    expect(valid.hasSeed()).toBe(true);
+    valid.dropSeed();
+    expect(valid.hasSeed()).toBe(false);
+
+    expect(createConvexTokens(fakeAuth([]), { initialToken: jwt("s1", 10) }).hasSeed()).toBe(false);
+    expect(createConvexTokens(fakeAuth([]), { initialToken: "not-a-jwt" }).hasSeed()).toBe(false);
+
+    // UTF-8 payload claim (e.g. non-ASCII user metadata) decodes cleanly.
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ sub: "u", sid: "s-utf8", name: "Åsa 日本語", exp: Math.floor(Date.now() / 1000) + 900 }),
+    );
+    const b64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const utf8Jwt = `${b64url({ alg: "ES256" })}.${b64}.sig`;
+    const t = createConvexTokens(fakeAuth([]), { initialToken: utf8Jwt });
+    expect(t.hasSeed()).toBe(true);
+    expect(await t.forSession("s-utf8")()).toBe(utf8Jwt);
+  });
 });
 
 describe("applyTrustedProxy", () => {
@@ -180,18 +200,76 @@ describe("authProxy", () => {
     expect([...seen[1]!.headers.keys()].filter((k) => k.startsWith("x-ironlatch-"))).toEqual([]);
   });
 
-  it("getToken asks the deployment with the request's cookies", async () => {
+  it("getToken asks the deployment with the request's cookies and forwards proxy headers", async () => {
+    const seen: Headers[] = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (_url: string, init: RequestInit) =>
-        new Headers(init.headers).get("cookie") === "s=1"
+      vi.fn(async (_url: string, init: RequestInit) => {
+        const h = new Headers(init.headers);
+        seen.push(h);
+        if (h.get("cookie") === "s=badjson") return new Response("not json", { status: 200 });
+        return h.get("cookie") === "s=1"
           ? Response.json({ token: "t" })
-          : new Response(null, { status: 401 }),
-      ),
+          : new Response(null, { status: 401 });
+      }),
     );
-    const opts = { convexSiteUrl: "https://dep.convex.site" };
-    expect(await getToken({ headers: new Headers({ cookie: "s=1" }) }, opts)).toBe("t");
+    const opts = { convexSiteUrl: "https://dep.convex.site", proxySecret: "s3cret" };
+    expect(
+      await getToken(
+        {
+          headers: new Headers({
+            cookie: "s=1",
+            "x-forwarded-host": "app.example.com",
+            "x-forwarded-proto": "https",
+            "x-forwarded-for": "6.6.6.6, 203.0.113.7, ",
+          }),
+        },
+        opts,
+      ),
+    ).toBe("t");
+    expect(seen[0]!.get("x-ironlatch-forwarded-host")).toBe("app.example.com");
+    expect(seen[0]!.get("x-ironlatch-forwarded-proto")).toBe("https");
+    expect(seen[0]!.get("x-ironlatch-client-ip")).toBe("203.0.113.7");
     expect(await getToken({ headers: new Headers({ cookie: "s=2" }) }, opts)).toBeNull();
+    expect(await getToken({ headers: new Headers({ cookie: "s=badjson" }) }, opts)).toBeNull();
     expect(await getToken({ headers: new Headers() }, opts)).toBeNull();
+  });
+
+  it("prefers reverse-proxy forwarded host/proto, normalizes basePath, and rejects .convex.cloud", async () => {
+    const seen: { url: string; headers: Headers; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        seen.push({ url, headers: new Headers(init.headers), body: init.body });
+        return new Response(null, { status: 204 });
+      }),
+    );
+    const proxy = authProxy({
+      convexSiteUrl: "https://dep.convex.site/",
+      basePath: "/api/auth/",
+      proxySecret: "s3cret",
+    });
+    // Behind Nginx/ALB/Fly: internal request.url is http://localhost:3000,
+    // public host and proto arrive via x-forwarded-*.
+    await proxy(
+      new Request("http://localhost:3000/api/auth/session", {
+        method: "DELETE",
+        headers: {
+          "x-forwarded-host": "evil.test, myapp.com",
+          "x-forwarded-proto": "http, https",
+        },
+      }),
+    );
+    expect(seen[0]!.url).toBe("https://dep.convex.site/api/auth/session");
+    expect(seen[0]!.headers.get("x-ironlatch-forwarded-host")).toBe("myapp.com");
+    expect(seen[0]!.headers.get("x-ironlatch-forwarded-proto")).toBe("https");
+    expect(seen[0]!.body).toBeUndefined();
+
+    // Passing .convex.cloud instead of .convex.site fails loudly with guidance.
+    await expect(
+      authProxy({ convexSiteUrl: "https://dep.convex.cloud" })(
+        new Request("https://app.example/api/auth/get-session"),
+      ),
+    ).rejects.toThrow(/\.convex\.site/);
   });
 });

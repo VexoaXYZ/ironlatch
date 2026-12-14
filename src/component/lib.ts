@@ -229,9 +229,10 @@ export async function* candidates(
   where: Where[] = [],
   map?: SlotMap,
 ): AsyncGenerator<Row> {
-  const slots = map ?? (await loadSlots(db, model));
   const usable = where.filter(indexable);
 
+  // Check primary-key lookups before touching `slotMap`: saves a DB read and
+  // avoids reactive `slotMap` subscriptions on hot paths like `getSession`.
   const idEq = usable.find(
     (w) => w.field === "id" && (w.operator ?? "eq") === "eq" && typeof w.value === "string",
   );
@@ -256,6 +257,8 @@ export async function* candidates(
     }
     return;
   }
+
+  const slots = map ?? (await loadSlots(db, model));
 
   const slotEq = usable.find(
     (w) => (w.operator ?? "eq") === "eq" && slots.has(w.field) && w.value !== null && isSlotValue(w.value),
